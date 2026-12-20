@@ -11,6 +11,7 @@
   },
   "dependencies": {
     "@hookform/resolvers": "^3.10.0",
+    "@phosphor-icons/react": "^2.1.10",
     "@oracle/contracts": "workspace:*",
     "@oracle/shared": "workspace:*",
     "@tanstack/react-query": "^5.62.11",
