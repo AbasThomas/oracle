@@ -1,0 +1,21 @@
+node_modules/
+dist/
+.next/
+build/
+out/
+
+# env
+.env
+.env.local
+.env.*.local
+!.env.example
+
+# prisma
+prisma/migrations/dev.db*
+apps/api/src/generated/
+
+# misc
+*.log
+.DS_Store
+.turbo/
+coverage/
