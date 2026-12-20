@@ -19,15 +19,16 @@ import {
   type Finding,
 } from "@/lib/oracle";
 import { AgentGlyph } from "./agent-glyph";
-import { DebateArenaRing } from "./debate-arena-ring";
 import { ORACLE_EASE } from "./motion-primitives";
 import { agentColor, agentColorAlpha } from "@/lib/agent-colors";
 import {
   ArrowRight,
   ArrowUp,
+  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ExternalLink,
   Loader2,
   Pause,
   Play,
@@ -36,28 +37,15 @@ import {
 
 // ─── constants ────────────────────────────────────────────────────────────────
 
-const ROLE_STANCE: Record<string, string> = {
-  STRATEGIST: "Defending",
-  SKEPTIC:    "Challenging",
-  RESEARCHER: "Supporting",
-  RED_TEAM:   "Attacking",
-  ADVOCATE:   "Defending",
-  SIMULATOR:  "Modeling",
-  JUDGE:      "Observing",
-};
-
 const ROUND_META = [
   { round: 1, title: "Opening",   desc: "Initial positions from investigation findings" },
   { round: 2, title: "Challenge", desc: "Direct cross-examination & counter-evidence" },
   { round: 3, title: "Rebuttal",  desc: "Defenses, revisions & position shifts" },
-  { round: 4, title: "Final",     desc: "Final positions, uncertainty & conditions" },
+  { round: 4, title: "Final",     desc: "Concluded positions and open uncertainties" },
 ];
 
-// How long each message stays on screen during playback (ms)
-const PLAYBACK_SPEED = 3800;
-// How many characters to reveal per frame during typewriter animation
-const CHARS_PER_TICK = 4;
-// How often the typewriter ticks (ms)
+const PLAYBACK_SPEED    = 3800;
+const CHARS_PER_TICK    = 4;
 const TYPEWRITER_INTERVAL = 18;
 
 type ParticipationMode = "challenge" | "what_if" | "council";
@@ -88,142 +76,271 @@ function agentLabel(name: string | null | undefined) {
   return AGENT_META[name.toUpperCase()]?.label ?? name;
 }
 
-// ─── Typewriter body ─────────────────────────────────────────────────────────
+// ─── Typewriter (only during playback) ───────────────────────────────────────
 
-function TypewriterText({
-  text,
-  playing,
-  color,
-}: {
-  text: string;
-  playing: boolean;
-  color: string;
-}) {
-  const [revealed, setRevealed] = useState(0);
-  const rafRef = useRef<ReturnType<typeof setInterval> | null>(null);
+function TypewriterText({ text, playing, color }: { text: string; playing: boolean; color: string }) {
+  const [revealed, setRevealed] = useState(playing ? 0 : text.length);
+  const timer = useRef<ReturnType<typeof setInterval> | null>(null);
 
   useEffect(() => {
-    // Reset on new text
     setRevealed(playing ? 0 : text.length);
   }, [text]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
-    if (!playing) {
-      setRevealed(text.length);
-      return;
-    }
+    if (!playing) { setRevealed(text.length); return; }
     setRevealed(0);
-    rafRef.current = setInterval(() => {
+    timer.current = setInterval(() => {
       setRevealed((r) => {
-        if (r >= text.length) {
-          if (rafRef.current) clearInterval(rafRef.current);
-          return r;
-        }
+        if (r >= text.length) { if (timer.current) clearInterval(timer.current); return r; }
         return Math.min(r + CHARS_PER_TICK, text.length);
       });
     }, TYPEWRITER_INTERVAL);
-    return () => { if (rafRef.current) clearInterval(rafRef.current); };
+    return () => { if (timer.current) clearInterval(timer.current); };
   }, [text, playing]);
 
   const done = revealed >= text.length;
-
   return (
-    <p className="text-[16px] leading-[1.9] text-white/85">
+    <span>
       {text.slice(0, revealed)}
-      {/* Blinking cursor during reveal */}
       {!done && playing && (
         <motion.span
           animate={{ opacity: [1, 0, 1] }}
           transition={{ duration: 0.7, repeat: Infinity }}
-          className="ml-px inline-block h-[1.1em] w-[2px] translate-y-[2px] rounded-sm"
+          className="ml-px inline-block h-[1em] w-[2px] translate-y-[1px] rounded-sm align-middle"
           style={{ background: color }}
         />
       )}
-    </p>
+    </span>
   );
 }
 
-// ─── Transcript row ───────────────────────────────────────────────────────────
+// ─── Argument card ────────────────────────────────────────────────────────────
 
-function TranscriptRow({
-  m,
+function ArgumentCard({
+  message,
+  allMessages,
+  findingsById,
   isCurrent,
   isPlaying,
+  messageKey,
   onClick,
 }: {
-  m: DebateMessage;
+  message: DebateMessage;
+  allMessages: DebateMessage[];
+  findingsById: Map<string, Finding>;
   isCurrent: boolean;
   isPlaying: boolean;
+  messageKey: number;
   onClick: () => void;
 }) {
-  const color = agentColor(m.authorAgent.toUpperCase());
+  const [evidenceOpen, setEvidenceOpen] = useState(false);
+  const authorKey  = message.authorAgent.toUpperCase();
+  const targetKey  = message.targetAgent?.toUpperCase() ?? null;
+  const color      = agentColor(authorKey);
+  const msgType    = message.messageType.toUpperCase();
+
+  // Find the message this one is responding to
+  const parentMsg = useMemo(() => {
+    if (!message.targetAgent) return null;
+    // Find the most recent message from targetAgent in a prior round, or same round
+    return allMessages
+      .filter(
+        (m) =>
+          m.id !== message.id &&
+          m.authorAgent.toUpperCase() === targetKey &&
+          (m.round < message.round || (m.round === message.round && m.id < message.id)),
+      )
+      .at(-1) ?? null;
+  }, [allMessages, message, targetKey]);
+
+  const evidence = useMemo(
+    () =>
+      (message.referencedFindings ?? [])
+        .map((id) => findingsById.get(id))
+        .filter((f): f is Finding => !!f),
+    [message.referencedFindings, findingsById],
+  );
+
+  const isChallenge  = msgType === "CHALLENGE";
+  const isRebuttal   = msgType === "REBUTTAL" || msgType === "RESPONSE";
+  const isResolved   = message.resolutionStatus?.toUpperCase() === "RESOLVED";
+
+  // Type tag colors
+  const typeTagStyle: React.CSSProperties =
+    isChallenge
+      ? { color: agentColorAlpha(authorKey, 0.9), background: agentColorAlpha(authorKey, 0.12) }
+      : isRebuttal
+        ? { color: "rgba(255,255,255,0.6)", background: "rgba(255,255,255,0.06)" }
+        : { color: "rgba(255,255,255,0.4)", background: "rgba(255,255,255,0.04)" };
 
   return (
-    <motion.button
+    <motion.article
       layout
-      type="button"
-      onClick={onClick}
-      className={`group flex w-full items-start gap-3 border-b border-white/[0.05] py-3 text-left transition-colors last:border-0 ${
-        isCurrent ? "text-white" : "text-white/40 hover:text-white/75"
-      }`}
+      initial={{ opacity: 0, y: 12 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.3, ease: ORACLE_EASE }}
+      className="relative"
     >
-      {/* Left accent bar — speaker color when current */}
-      <span
-        className="mt-1 h-10 w-[2px] shrink-0 rounded-full transition-all duration-300"
+      {/* Left border — speaker color, thicker when current */}
+      <div
+        className="absolute inset-y-0 left-0 w-[3px] rounded-full transition-all duration-300"
         style={{
-          background: isCurrent ? color : "rgba(255,255,255,0.06)",
-          opacity: isCurrent ? 1 : 0.5,
+          background: isCurrent ? color : agentColorAlpha(authorKey, 0.2),
+          opacity: isCurrent ? 1 : 0.6,
         }}
       />
 
-      {/* Round + type */}
-      <div className="mt-0.5 flex w-10 shrink-0 flex-col items-start gap-0.5">
-        <span className={`font-mono text-[10px] tabular-nums ${isCurrent ? "text-white/60" : "text-white/20"}`}>
-          R{String(m.round).padStart(2, "0")}
-        </span>
-        <span className={`font-mono text-[9px] uppercase tracking-[0.1em] ${isCurrent ? "text-white/35" : "text-white/15"}`}>
-          {m.messageType.slice(0, 4)}
-        </span>
-      </div>
+      <div
+        className={`ml-5 cursor-pointer rounded-r-xl border-y border-r transition-all duration-200 ${
+          isCurrent
+            ? "border-white/10 bg-[#0D0D0D]"
+            : "border-white/[0.05] bg-transparent hover:border-white/[0.08] hover:bg-[#0A0A0A]"
+        }`}
+        onClick={onClick}
+      >
+        {/* Card header */}
+        <div className="flex items-start justify-between gap-3 px-5 pt-4">
+          <div className="flex items-center gap-2.5">
+            <AgentGlyph
+              agentType={authorKey}
+              size={isCurrent ? 24 : 20}
+              active={isCurrent && isPlaying}
+              completed={!isCurrent}
+            />
+            <div>
+              <span
+                className="block text-[13px] font-semibold leading-tight"
+                style={{ color }}
+              >
+                {agentLabel(message.authorAgent)}
+              </span>
+              {targetKey && (
+                <span className="mt-0.5 flex items-center gap-1 text-[11px]">
+                  <span style={{ color: agentColorAlpha(authorKey, 0.4) }}>→</span>
+                  <span style={{ color: agentColorAlpha(targetKey, 0.65) }}>
+                    {agentLabel(message.targetAgent)}
+                  </span>
+                </span>
+              )}
+            </div>
+          </div>
 
-      {/* Content */}
-      <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-1.5">
-          <AgentGlyph
-            agentType={m.authorAgent.toUpperCase()}
-            size={14}
-            completed={!isCurrent}
-            active={isCurrent && isPlaying}
-          />
-          <span
-            className="text-[12px] font-medium leading-tight transition-colors duration-200"
-            style={{ color: isCurrent ? color : undefined }}
-          >
-            {agentLabel(m.authorAgent)}
-          </span>
-          {m.targetAgent && (
-            <span className="text-[11px] text-white/25">
-              → {agentLabel(m.targetAgent)}
+          <div className="flex shrink-0 items-center gap-2 pt-0.5">
+            <span
+              className="rounded-full px-2 py-0.5 font-mono text-[9px] uppercase tracking-[0.1em]"
+              style={typeTagStyle}
+            >
+              {message.messageType.toLowerCase()}
             </span>
+            <span className="font-mono text-[10px] text-white/20">
+              R{String(message.round).padStart(2, "0")}
+            </span>
+            {isResolved && (
+              <Check className="h-3 w-3 text-white/35" />
+            )}
+          </div>
+        </div>
+
+        {/* Quoted parent message (for challenges / rebuttals) */}
+        {parentMsg && (isChallenge || isRebuttal) && (
+          <div className="mx-5 mt-3 overflow-hidden rounded-lg border-l-2 pl-3 pr-3 py-2.5"
+            style={{
+              borderColor: agentColorAlpha(targetKey ?? "ORACLE", 0.4),
+              background: agentColorAlpha(targetKey ?? "ORACLE", 0.04),
+            }}
+          >
+            <p className="font-mono text-[9.5px] uppercase tracking-[0.1em] mb-1" style={{ color: agentColorAlpha(targetKey ?? "ORACLE", 0.5) }}>
+              {isChallenge ? "Challenging" : "Responding to"} {agentLabel(message.targetAgent)}
+            </p>
+            <p className="text-[12px] leading-relaxed text-white/50 line-clamp-2">
+              {parentMsg.content}
+            </p>
+          </div>
+        )}
+
+        {/* Body */}
+        <div className="px-5 pb-4 pt-3">
+          <p className="text-[14.5px] leading-[1.85] text-white/85">
+            {isCurrent && isPlaying ? (
+              <TypewriterText text={message.content} playing={isPlaying} color={color} />
+            ) : (
+              message.content
+            )}
+          </p>
+
+          {/* Evidence */}
+          {evidence.length > 0 && (
+            <div className="mt-4">
+              <button
+                type="button"
+                onClick={(e) => { e.stopPropagation(); setEvidenceOpen((v) => !v); }}
+                className="flex items-center gap-1.5 font-mono text-[9.5px] uppercase tracking-[0.12em] transition-colors"
+                style={{ color: evidenceOpen ? agentColorAlpha(authorKey, 0.7) : "rgba(255,255,255,0.3)" }}
+              >
+                <ChevronDown
+                  className="h-3 w-3 transition-transform duration-200"
+                  style={{ transform: evidenceOpen ? "rotate(180deg)" : "rotate(0deg)" }}
+                />
+                {evidence.length} {evidence.length === 1 ? "finding" : "findings"} referenced
+              </button>
+
+              <AnimatePresence initial={false}>
+                {evidenceOpen && (
+                  <motion.div
+                    initial={{ height: 0, opacity: 0 }}
+                    animate={{ height: "auto", opacity: 1 }}
+                    exit={{ height: 0, opacity: 0 }}
+                    transition={{ duration: 0.22, ease: ORACLE_EASE }}
+                    className="overflow-hidden"
+                  >
+                    <div className="mt-2 space-y-2">
+                      {evidence.map((f) => {
+                        const evArr = Array.isArray(f.evidence)
+                          ? (f.evidence as { title?: string; url?: string; summary?: string }[])
+                          : [];
+                        return (
+                          <div
+                            key={f.id}
+                            className="rounded-lg border p-3"
+                            style={{ borderColor: agentColorAlpha(authorKey, 0.15), background: agentColorAlpha(authorKey, 0.04) }}
+                          >
+                            <p className="font-mono text-[9px] uppercase tracking-[0.12em] mb-1" style={{ color: agentColorAlpha(authorKey, 0.55) }}>
+                              {f.category}
+                            </p>
+                            <p className="text-[12.5px] font-medium text-white/80">{f.title}</p>
+                            {f.description && (
+                              <p className="mt-1 text-[12px] leading-relaxed text-white/50">{f.description}</p>
+                            )}
+                            {evArr.map((ev, i) => (
+                              <div key={i} className="mt-2 border-t border-white/[0.06] pt-2">
+                                {ev.url ? (
+                                  <a
+                                    href={ev.url}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    onClick={(e) => e.stopPropagation()}
+                                    className="inline-flex items-center gap-1 text-[11.5px] text-white/70 underline underline-offset-2 decoration-white/25 hover:decoration-white/60"
+                                  >
+                                    {ev.title || ev.url}
+                                    <ExternalLink className="h-3 w-3" />
+                                  </a>
+                                ) : (
+                                  <p className="text-[11.5px] text-white/55">{ev.title || ev.summary}</p>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
+            </div>
           )}
         </div>
-        <p className="mt-1 line-clamp-1 text-[12px] leading-relaxed text-white/40">
-          {m.content}
-        </p>
       </div>
-
-      {/* Resolution dot */}
-      <span
-        className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full"
-        style={{
-          background:
-            m.resolutionStatus.toUpperCase() === "RESOLVED"
-              ? "rgba(255,255,255,0.45)"
-              : "rgba(255,255,255,0.1)",
-        }}
-        title={m.resolutionStatus.toLowerCase()}
-      />
-    </motion.button>
+    </motion.article>
   );
 }
 
@@ -239,89 +356,56 @@ export function DebateView({
   verdictReady = false,
   onRevealVerdict,
 }: DebateViewProps) {
-  const [introDone,       setIntroDone]       = useState(false);
-  const [mobilePanel,     setMobilePanel]     = useState<"council" | "stage" | "brief">("stage");
-  const [activeIndex,     setActiveIndex]     = useState(0);
-  const [playing,         setPlaying]         = useState(false);
-  const [filterAgent,     setFilterAgent]     = useState<string | null>(null);
-  const [expandedEvidenceId, setExpandedEvidenceId] = useState<string | null>(null);
-  const [mode,            setMode]            = useState<ParticipationMode>("challenge");
-  const [input,           setInput]           = useState("");
-  const [interventions,   setInterventions]   = useState<Intervention[]>([]);
-  // key increments each time we transition to a new message during playback
-  // — used to restart the typewriter and ring signal
-  const [messageKey, setMessageKey] = useState(0);
+  const [introDone,     setIntroDone]   = useState(false);
+  const [activeIndex,   setActiveIndex] = useState(0);
+  const [playing,       setPlaying]     = useState(false);
+  const [filterAgent,   setFilterAgent] = useState<string | null>(null);
+  const [filterType,    setFilterType]  = useState<string | null>(null);
+  const [mode,          setMode]        = useState<ParticipationMode>("challenge");
+  const [input,         setInput]       = useState("");
+  const [interventions, setInterventions] = useState<Intervention[]>([]);
+  const [messageKey,    setMessageKey]  = useState(0);
+  const scrollRef = useRef<HTMLDivElement>(null);
 
-  const transcriptRef = useRef<HTMLDivElement>(null);
-
-  // Sync to latest when live
+  // Brief intro
   useEffect(() => {
-    if (messages.length === 0) return;
+    const t = setTimeout(() => setIntroDone(true), 650);
+    return () => clearTimeout(t);
+  }, []);
+
+  // Keep at latest when live
+  useEffect(() => {
+    if (!messages.length) return;
     if (debateActive) setActiveIndex(messages.length - 1);
     else if (activeIndex >= messages.length) setActiveIndex(messages.length - 1);
   }, [messages.length, debateActive]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const visibleMessages = useMemo(
-    () =>
-      filterAgent
-        ? messages.filter(
-            (m) =>
-              m.authorAgent.toUpperCase() === filterAgent ||
-              m.targetAgent?.toUpperCase() === filterAgent,
-          )
-        : messages,
-    [messages, filterAgent],
-  );
-
-  // Clamp index to visible list
-  const safeIndex = Math.min(activeIndex, Math.max(0, visibleMessages.length - 1));
-  const currentMessage = visibleMessages[safeIndex] ?? null;
-
-  // Advance during playback — uses visibleMessages length
+  // Playback stepper
   useEffect(() => {
-    if (!playing || visibleMessages.length === 0) return;
+    if (!playing || !messages.length) return;
     const t = setInterval(() => {
       setActiveIndex((prev) => {
         const next = prev + 1;
-        if (next >= visibleMessages.length) {
-          setPlaying(false);
-          return prev;
-        }
-        setMessageKey((k) => k + 1); // triggers typewriter + ring reset
+        if (next >= visibleMessages.length) { setPlaying(false); return prev; }
+        setMessageKey((k) => k + 1);
         return next;
       });
     }, PLAYBACK_SPEED);
     return () => clearInterval(t);
-  }, [playing, visibleMessages.length]);
-
-  // Bump messageKey whenever index changes manually too
-  const goTo = useCallback((idx: number) => {
-    setPlaying(false);
-    setActiveIndex(idx);
-    setMessageKey((k) => k + 1);
-  }, []);
-
-  // Auto-scroll transcript row into view
-  useEffect(() => {
-    if (!transcriptRef.current) return;
-    const active = transcriptRef.current.querySelector("[data-current='true']");
-    active?.scrollIntoView({ block: "nearest", behavior: "smooth" });
-  }, [safeIndex]);
-
-  // ── Derived data ──────────────────────────────────────────────────────────
+  }, [playing, messages.length]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const findingsById = useMemo(() => new Map(findings.map((f) => [f.id, f])), [findings]);
 
-  const participatingAgents = useMemo(() => {
+  const participants = useMemo(() => {
     const s = new Set<string>();
     for (const m of messages) {
       s.add(m.authorAgent.toUpperCase());
       if (m.targetAgent) s.add(m.targetAgent.toUpperCase());
     }
-    return AGENT_ORDER.filter((a) => s.has(a) || a === "JUDGE");
+    return AGENT_ORDER.filter((a) => s.has(a));
   }, [messages]);
 
-  const contributionsByAgent = useMemo(() => {
+  const contributionCount = useMemo(() => {
     const map: Record<string, number> = {};
     for (const m of messages) {
       const k = m.authorAgent.toUpperCase();
@@ -330,71 +414,57 @@ export function DebateView({
     return map;
   }, [messages]);
 
-  const maxRound    = useMemo(() => Math.max(1, ...messages.map((m) => m.round), 4), [messages]);
-  const currentRound = currentMessage?.round ?? 1;
+  const visibleMessages = useMemo(() => {
+    let ms = messages;
+    if (filterAgent) ms = ms.filter((m) => m.authorAgent.toUpperCase() === filterAgent || m.targetAgent?.toUpperCase() === filterAgent);
+    if (filterType)  ms = ms.filter((m) => m.messageType.toUpperCase() === filterType);
+    return ms;
+  }, [messages, filterAgent, filterType]);
 
-  const unresolvedChallenges = useMemo(
-    () => messages.filter(
-      (m) => m.messageType.toUpperCase() === "CHALLENGE" && m.resolutionStatus.toUpperCase() === "UNRESOLVED",
-    ),
+  const safeIndex    = Math.min(activeIndex, Math.max(0, visibleMessages.length - 1));
+  const currentMsg   = visibleMessages[safeIndex] ?? null;
+  const currentRound = currentMsg?.round ?? 1;
+  const maxRound     = useMemo(() => Math.max(1, ...messages.map((m) => m.round)), [messages]);
+  const activeColor  = currentMsg ? agentColor(currentMsg.authorAgent.toUpperCase()) : "#FFFFFF";
+
+  const roundCounts = useMemo(() => {
+    const map: Record<number, number> = {};
+    for (const m of messages) map[m.round] = (map[m.round] ?? 0) + 1;
+    return map;
+  }, [messages]);
+
+  const goTo = useCallback((idx: number) => {
+    setPlaying(false);
+    setActiveIndex(idx);
+    setMessageKey((k) => k + 1);
+  }, []);
+
+  // Scroll current card into view
+  useEffect(() => {
+    if (!scrollRef.current) return;
+    const el = scrollRef.current.querySelector("[data-current='true']");
+    el?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }, [safeIndex]);
+
+  // Scrubber
+  const rawProgress  = visibleMessages.length > 1 ? safeIndex / (visibleMessages.length - 1) : 0;
+  const springProg   = useSpring(rawProgress, { stiffness: 120, damping: 20 });
+  const scrubWidth   = useTransform(springProg, [0, 1], ["0%", "100%"]);
+
+  const unresolvedCount = useMemo(
+    () => messages.filter((m) => m.messageType.toUpperCase() === "CHALLENGE" && m.resolutionStatus?.toUpperCase() !== "RESOLVED").length,
     [messages],
   );
-  const resolvedCount = useMemo(
-    () => messages.filter((m) => m.resolutionStatus.toUpperCase() === "RESOLVED").length,
-    [messages],
-  );
-  const keyDiscoveries = useMemo(
-    () => [...findings].sort((a, b) => (b.confidence ?? 0) - (a.confidence ?? 0)).slice(0, 4),
-    [findings],
-  );
-  const riskFindings = useMemo(
-    () => findings.filter((f) => /risk|threat|failure|weakness|skeptic|warning/i.test(f.category)),
-    [findings],
-  );
-  const avgConfidence = useMemo(() => {
-    const scored = findings.filter((f) => typeof f.confidence === "number" && f.confidence > 0);
-    if (!scored.length) return null;
-    return Math.round(scored.reduce((acc, f) => acc + f.confidence, 0) / scored.length * 100);
-  }, [findings]);
 
-  const currentEvidence = useMemo(
-    () => (currentMessage?.referencedFindings ?? [])
-      .map((id) => findingsById.get(id))
-      .filter((f): f is Finding => !!f),
-    [currentMessage, findingsById],
-  );
-  const relatedResponses = useMemo(() => {
-    if (!currentMessage) return [];
-    const author = currentMessage.authorAgent.toUpperCase();
-    return messages.filter(
-      (m) => m.id !== currentMessage.id && m.round >= currentMessage.round && m.targetAgent?.toUpperCase() === author,
-    );
-  }, [messages, currentMessage]);
-
-  // ── Progress spring for scrubber ─────────────────────────────────────────
-  const rawProgress = visibleMessages.length > 1 ? safeIndex / (visibleMessages.length - 1) : 0;
-  const springProgress = useSpring(rawProgress, { stiffness: 120, damping: 20 });
-  const scrubberWidth = useTransform(springProgress, [0, 1], ["0%", "100%"]);
-
-  // Author color for active message
-  const activeColor = currentMessage ? agentColor(currentMessage.authorAgent.toUpperCase()) : "#FFFFFF";
-
-  // Current agent type for panel accents
-  const currentAgent = currentMessage?.authorAgent.toUpperCase() ?? null;
-
-  // ── Ask mutation ─────────────────────────────────────────────────────────
   const askMutation = useMutation({
     mutationFn: async (payload: { prompt: string; mode: ParticipationMode }) => {
-      const targetAgent =
-        payload.mode === "challenge" && currentMessage
-          ? currentMessage.authorAgent.toUpperCase()
-          : undefined;
+      const targetAgent = payload.mode === "challenge" && currentMsg ? currentMsg.authorAgent.toUpperCase() : undefined;
       const prefix =
-        payload.mode === "challenge" && currentMessage
-          ? `[Challenge to ${agentLabel(currentMessage.authorAgent)} regarding: "${currentMessage.content.slice(0, 140)}…"] `
+        payload.mode === "challenge" && currentMsg
+          ? `[Challenge to ${agentLabel(currentMsg.authorAgent)}: "${currentMsg.content.slice(0, 120)}…"] `
           : payload.mode === "what_if"
-            ? "[New assumption / What-if constraint for the council] "
-            : "[Question to the entire council] ";
+            ? "[What-if constraint] "
+            : "[Question to council] ";
       const res = await api.post<ChatResponse>(`/analyses/${analysisId}/chat`, {
         message: `${prefix}${payload.prompt}`,
         context: { view: "debate", agentType: targetAgent },
@@ -404,864 +474,418 @@ export function DebateView({
     onSuccess: ({ res, targetAgent }, vars) => {
       setInterventions((prev) => [
         ...prev,
-        {
-          id: `${Date.now()}`,
-          mode: vars.mode,
-          prompt: vars.prompt,
-          targetAgent,
-          answer: res.answer,
-          suggestions: res.suggestions ?? [],
-        },
+        { id: `${Date.now()}`, mode: vars.mode, prompt: vars.prompt, targetAgent, answer: res.answer, suggestions: res.suggestions ?? [] },
       ]);
+      setInput("");
     },
   });
 
-  const submitIntervention = (text?: string) => {
+  const submit = (text?: string) => {
     const q = (text ?? input).trim();
     if (!q || askMutation.isPending) return;
     setInput("");
     askMutation.mutate({ prompt: q, mode });
   };
 
-  const atFinal          = messages.length > 0 && safeIndex >= visibleMessages.length - 1 && !debateActive;
-  const councilConcluded = !debateActive && (verdictReady || atFinal);
+  const atFinal         = messages.length > 0 && safeIndex >= visibleMessages.length - 1 && !debateActive;
+  const councilDone     = !debateActive && (verdictReady || atFinal);
+  const messageTypes    = useMemo(() => [...new Set(messages.map((m) => m.messageType.toUpperCase()))], [messages]);
 
-  // ─── Intro ────────────────────────────────────────────────────────────────
+  // ─── Entry screen ──────────────────────────────────────────────────────────
   if (!introDone || messages.length === 0) {
     return (
-      <div className="relative flex h-full flex-col items-center justify-center overflow-hidden bg-black px-6">
-        {/* Center content */}
+      <div className="flex h-full flex-col items-center justify-center bg-black px-8">
+        {/* Logo */}
         <motion.div
-          initial={{ opacity: 0, y: 8 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.6, ease: ORACLE_EASE }}
-          className="relative z-10 flex flex-col items-center text-center"
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          transition={{ duration: 0.5, ease: ORACLE_EASE }}
+          className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[#0D0D0D]"
         >
-          {/* ORACLE logo — plain square, no border circle, no glow */}
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img src="/logo.png" alt="ORACLE" className="h-8 w-8 rounded-xl object-contain" draggable={false} />
+        </motion.div>
+
+        {/* Headline */}
+        <motion.h2
+          initial={{ opacity: 0, y: 6 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.45, delay: 0.12, ease: ORACLE_EASE }}
+          className="mt-6 font-serif text-[26px] font-normal leading-snug tracking-[-0.015em] text-white text-center"
+        >
+          {messages.length > 0
+            ? "The specialists have argued."
+            : analysisActive
+              ? "Debate is assembling."
+              : "No debate recorded."}
+        </motion.h2>
+
+        {/* Agent glyph row */}
+        {participants.length > 0 && (
           <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
-            transition={{ duration: 0.5, ease: ORACLE_EASE }}
-            className="mb-10"
+            transition={{ delay: 0.3, duration: 0.4 }}
+            className="mt-7 flex items-center gap-4"
           >
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img src="/logo.png" alt="ORACLE" className="h-12 w-12 object-contain" draggable={false} />
+            {participants.map((a, i) => (
+              <motion.div
+                key={a}
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 0.4 }}
+                transition={{ delay: 0.35 + i * 0.06, duration: 0.3 }}
+              >
+                <AgentGlyph agentType={a} size={20} completed />
+              </motion.div>
+            ))}
           </motion.div>
+        )}
 
-          {/* Serif headline */}
-          <motion.h2
-            initial={{ opacity: 0, y: 6 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.5, delay: 0.2, ease: ORACLE_EASE }}
-            className="font-serif text-[26px] font-normal leading-[1.2] tracking-[-0.01em] text-white"
+        {/* CTA */}
+        {messages.length > 0 && (
+          <motion.button
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            transition={{ delay: 0.7, duration: 0.3 }}
+            onClick={() => setIntroDone(true)}
+            className="mt-10 flex items-center gap-1.5 text-[13px] text-white/40 transition-colors hover:text-white/70"
           >
-            The specialists have debated.
-          </motion.h2>
-
-          {/* Agent glyphs — staggered fade-in, single row, no pills/borders/labels */}
-          {messages.length > 0 && (
-            <div className="mt-10 flex items-center justify-center gap-6">
-              {participatingAgents.map((a, i) => (
-                <motion.div
-                  key={a}
-                  initial={{ opacity: 0 }}
-                  animate={{ opacity: 1 }}
-                  transition={{ delay: 0.4 + i * 0.1, duration: 0.4, ease: ORACLE_EASE }}
-                  style={{ color: agentColor(a) }}
-                >
-                  <AgentGlyph agentType={a} size={22} completed />
-                </motion.div>
-              ))}
-            </div>
-          )}
-
-          {/* "Begin →" text button — fades in last, no border */}
-          {messages.length > 0 && (
-            <motion.button
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              transition={{ delay: 0.4 + participatingAgents.length * 0.1 + 0.3, duration: 0.4 }}
-              onClick={() => setIntroDone(true)}
-              className="mt-12 text-[14px] text-white/60 transition-colors hover:text-white"
-            >
-              Begin →
-            </motion.button>
-          )}
-
-          {/* Loading / empty states */}
-          {messages.length === 0 && (
-            <motion.p
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              transition={{ delay: 0.4, duration: 0.4 }}
-              className="mt-6 font-mono text-[11px] uppercase tracking-[0.2em] text-white/30"
-            >
-              {analysisActive ? "Assembling positions…" : "No debate recorded"}
-            </motion.p>
-          )}
-        </motion.div>
+            Begin
+            <ArrowRight className="h-3.5 w-3.5" />
+          </motion.button>
+        )}
       </div>
     );
   }
 
-  // ─── Main layout ──────────────────────────────────────────────────────────
+  // ─── Main layout ───────────────────────────────────────────────────────────
   return (
     <div className="flex h-full min-h-0 flex-col bg-black text-white">
 
       {/* ── Top bar ─────────────────────────────────────────────────────── */}
-      <div className="flex shrink-0 items-center justify-between gap-4 border-b border-white/[0.06] px-5 py-3 sm:px-7">
-        {/* Status — left-aligned, larger/cleaner */}
-        <div className="flex min-w-0 items-center gap-3">
+      <div className="flex shrink-0 items-center justify-between border-b border-white/[0.06] px-5 py-2 sm:px-7">
+        {/* Left: status */}
+        <div className="flex items-center gap-2.5">
           <motion.span
             className="h-2 w-2 shrink-0 rounded-full"
-            animate={
-              debateActive || playing
-                ? { scale: [1, 1.5, 1], opacity: [1, 0.3, 1] }
-                : { scale: 1, opacity: 0.4 }
-            }
-            transition={{ duration: 1.4, repeat: debateActive || playing ? Infinity : 0, ease: "easeInOut" }}
-            style={{ background: debateActive || playing ? activeColor : "white" }}
+            animate={debateActive ? { scale: [1, 1.4, 1], opacity: [1, 0.4, 1] } : { scale: 1, opacity: 0.25 }}
+            transition={{ duration: 1.1, repeat: debateActive ? Infinity : 0, ease: "easeInOut" }}
+            style={{ background: debateActive ? activeColor : "white" }}
           />
-          <span className="text-[13px] font-medium text-white/80">
-            {debateActive ? "Live" : playing ? "Playing" : "Archive"}
+          <span className="font-mono text-[11px] uppercase tracking-[0.14em] text-white/50">
+            {debateActive ? "Live" : "Archive"}
           </span>
           <span className="hidden h-3.5 w-px bg-white/[0.1] sm:block" />
-          <span className="hidden truncate font-mono text-[11px] text-white/35 sm:block">
-            {participatingAgents.length} agents · Round {String(currentRound).padStart(2, "0")} / {String(maxRound).padStart(2, "0")}
+          <span className="hidden font-mono text-[11px] text-white/25 sm:block">
+            {participants.length} specialists · {messages.length} exchanges
+            {unresolvedCount > 0 && ` · ${unresolvedCount} open`}
           </span>
         </div>
 
-        {/* Controls — pill-shaped group */}
-        <div className="flex shrink-0 items-center rounded-full border border-white/10 bg-white/5">
-          <ControlBtn
-            onClick={() => { setActiveIndex(0); setMessageKey((k) => k + 1); setPlaying(true); }}
-            title="Replay from start"
-          >
+        {/* Right: playback pill */}
+        <div className="flex items-center gap-px rounded-full border border-white/[0.1] bg-[#0E0E0E] px-1 py-1">
+          <CtrlBtn onClick={() => { setActiveIndex(0); setMessageKey((k) => k + 1); setPlaying(true); }} title="Replay">
             <RotateCcw className="h-3.5 w-3.5" />
-          </ControlBtn>
-
-          <span className="h-4 w-px bg-white/10" />
-
-          <ControlBtn
+          </CtrlBtn>
+          <CtrlBtn
             onClick={() => {
-              if (!playing && safeIndex >= visibleMessages.length - 1) {
-                setActiveIndex(0);
-                setMessageKey((k) => k + 1);
-              }
+              if (!playing && safeIndex >= visibleMessages.length - 1) { setActiveIndex(0); setMessageKey((k) => k + 1); }
               setPlaying((p) => !p);
             }}
           >
             <AnimatePresence mode="wait" initial={false}>
-              {playing ? (
-                <motion.span
-                  key="pause"
-                  initial={{ scale: 0.7, opacity: 0 }}
-                  animate={{ scale: 1, opacity: 1 }}
-                  exit={{ scale: 0.7, opacity: 0 }}
-                  transition={{ duration: 0.14 }}
-                >
-                  <Pause className="h-3.5 w-3.5" />
-                </motion.span>
-              ) : (
-                <motion.span
-                  key="play"
-                  initial={{ scale: 0.7, opacity: 0 }}
-                  animate={{ scale: 1, opacity: 1 }}
-                  exit={{ scale: 0.7, opacity: 0 }}
-                  transition={{ duration: 0.14 }}
-                >
-                  <Play className="h-3.5 w-3.5" />
-                </motion.span>
-              )}
+              {playing
+                ? <motion.span key="p" initial={{ scale: 0.7, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: 0.7, opacity: 0 }} transition={{ duration: 0.12 }}><Pause className="h-3.5 w-3.5" /></motion.span>
+                : <motion.span key="pl" initial={{ scale: 0.7, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: 0.7, opacity: 0 }} transition={{ duration: 0.12 }}><Play className="h-3.5 w-3.5" /></motion.span>
+              }
             </AnimatePresence>
             <span className="hidden text-[11px] sm:inline">{playing ? "Pause" : "Play"}</span>
-          </ControlBtn>
-
-          <span className="h-4 w-px bg-white/10" />
-
-          <ControlBtn
-            onClick={() => goTo(Math.max(0, safeIndex - 1))}
-            disabled={safeIndex <= 0}
-            aria-label="Previous"
-          >
-            <ChevronLeft className="h-3.5 w-3.5" />
-          </ControlBtn>
-          <span className="w-10 text-center font-mono text-[11px] tabular-nums text-white/40">
-            {safeIndex + 1}/{visibleMessages.length}
-          </span>
-          <ControlBtn
-            onClick={() => goTo(Math.min(visibleMessages.length - 1, safeIndex + 1))}
-            disabled={safeIndex >= visibleMessages.length - 1}
-            aria-label="Next"
-          >
-            <ChevronRight className="h-3.5 w-3.5" />
-          </ControlBtn>
+          </CtrlBtn>
+          <span className="mx-1 h-3 w-px bg-white/[0.1]" />
+          <CtrlBtn onClick={() => goTo(Math.max(0, safeIndex - 1))} disabled={safeIndex <= 0}><ChevronLeft className="h-3.5 w-3.5" /></CtrlBtn>
+          <span className="w-10 text-center font-mono text-[11px] tabular-nums text-white/35">{safeIndex + 1}/{visibleMessages.length}</span>
+          <CtrlBtn onClick={() => goTo(Math.min(visibleMessages.length - 1, safeIndex + 1))} disabled={safeIndex >= visibleMessages.length - 1}><ChevronRight className="h-3.5 w-3.5" /></CtrlBtn>
         </div>
       </div>
 
       {/* ── Scrubber ─────────────────────────────────────────────────────── */}
       <div
-        className="relative w-full shrink-0 cursor-pointer py-3"
+        className="group relative h-4 w-full shrink-0 cursor-pointer"
         onClick={(e) => {
-          const rect = e.currentTarget.getBoundingClientRect();
-          const pct  = (e.clientX - rect.left) / rect.width;
-          const idx  = Math.round(pct * (visibleMessages.length - 1));
-          goTo(Math.max(0, Math.min(visibleMessages.length - 1, idx)));
+          const r = e.currentTarget.getBoundingClientRect();
+          goTo(Math.round(((e.clientX - r.left) / r.width) * (visibleMessages.length - 1)));
         }}
-        title="Click to scrub"
       >
-        {/* Round tick marks above track */}
-        <div className="pointer-events-none absolute inset-x-0 top-0 h-3">
+        <div className="absolute inset-x-0 top-1/2 h-[3px] -translate-y-1/2 bg-white/[0.05]">
+          <motion.div className="h-full" style={{ width: scrubWidth, background: activeColor }} />
+          {/* Round boundary ticks */}
           {ROUND_META.map((r) => {
             const firstIdx = visibleMessages.findIndex((m) => m.round === r.round);
-            if (firstIdx === -1) return null;
+            if (firstIdx < 0 || firstIdx === 0) return null;
             const pct = visibleMessages.length > 1 ? (firstIdx / (visibleMessages.length - 1)) * 100 : 0;
             return (
-              <div
+              <span
                 key={r.round}
-                className="absolute top-1 h-[6px] w-px bg-white/20"
+                className="absolute top-1/2 h-2.5 w-px -translate-y-1/2 bg-white/20"
                 style={{ left: `${pct}%` }}
               />
             );
           })}
-        </div>
-        {/* Track */}
-        <div className="relative h-[4px] w-full bg-white/[0.05]">
-          <motion.div
-            className="h-full origin-left"
-            style={{ width: scrubberWidth, background: activeColor }}
-          />
           {/* Thumb */}
           <motion.div
-            className="absolute top-1/2 h-3 w-3 -translate-y-1/2 rounded-full border border-black"
-            style={{
-              left: scrubberWidth,
-              background: activeColor,
-              x: "-50%",
-            }}
+            className="absolute top-1/2 h-3 w-3 -translate-y-1/2 rounded-full border border-black opacity-0 transition-opacity duration-150 group-hover:opacity-100"
+            style={{ left: scrubWidth, x: "-50%", background: activeColor }}
           />
         </div>
       </div>
 
-      {/* ── Mobile tab bar ───────────────────────────────────────────────── */}
-      <div className="flex shrink-0 border-b border-white/[0.06] lg:hidden">
-        {(["council", "stage", "brief"] as const).map((key) => (
-          <button
-            key={key}
-            onClick={() => setMobilePanel(key)}
-            className={`flex-1 py-2.5 font-mono text-[11px] uppercase tracking-[0.12em] transition-colors ${
-              mobilePanel === key ? "text-white" : "text-white/35"
-            }`}
-          >
-            {key === "brief" ? "Brief" : key.charAt(0).toUpperCase() + key.slice(1)}
-          </button>
-        ))}
+      {/* ── Round navigation ─────────────────────────────────────────────── */}
+      <div className="flex shrink-0 items-center gap-1 border-b border-white/[0.06] px-5 py-2 sm:px-7">
+        {ROUND_META.map((r) => {
+          const hasRound  = (roundCounts[r.round] ?? 0) > 0;
+          const isCurrent = currentRound === r.round;
+          const isDone    = hasRound && r.round < currentRound;
+          return (
+            <button
+              key={r.round}
+              type="button"
+              disabled={!hasRound}
+              onClick={() => {
+                const idx = visibleMessages.findIndex((m) => m.round === r.round);
+                if (idx !== -1) goTo(idx);
+              }}
+              className={`relative flex items-center gap-1.5 rounded-full px-3 py-1 font-mono text-[10px] uppercase tracking-[0.1em] transition-all duration-150 ${
+                isCurrent
+                  ? "bg-white/10 text-white"
+                  : isDone
+                    ? "text-white/40 hover:text-white/65"
+                    : hasRound
+                      ? "text-white/30 hover:text-white/55"
+                      : "cursor-default text-white/15"
+              }`}
+            >
+              {isDone && <Check className="h-2.5 w-2.5 opacity-50" />}
+              <span>{r.title}</span>
+              {hasRound && (
+                <span
+                  className="rounded-full px-1 font-mono text-[9px]"
+                  style={isCurrent
+                    ? { background: agentColorAlpha(currentMsg?.authorAgent.toUpperCase() ?? "ORACLE", 0.2), color: activeColor }
+                    : { background: "rgba(255,255,255,0.06)", color: "rgba(255,255,255,0.3)" }
+                  }
+                >
+                  {roundCounts[r.round]}
+                </span>
+              )}
+            </button>
+          );
+        })}
       </div>
 
-      {/* ── 3-column arena ───────────────────────────────────────────────── */}
-      <div className="grid min-h-0 flex-1 lg:grid-cols-[256px_1fr_272px]">
-
-        {/* LEFT — Council ────────────────────────────────────────────────── */}
-        <aside
-          className={`flex min-h-0 flex-col border-r border-white/[0.06] bg-[#040404] lg:flex ${
-            mobilePanel === "council" ? "flex" : "hidden"
-          }`}
-        >
-          {/* Colored hairline at top in current speaking agent's color */}
-          <div
-            className="h-[2px] w-full shrink-0"
-            style={{ background: currentAgent ? agentColor(currentAgent) : "transparent" }}
-          />
-
-          {/* Arena ring — keyed so signal resets on each new message */}
-          <div key={`ring-${messageKey}`}>
-            <DebateArenaRing
-              speakingAgent={currentMessage?.authorAgent ?? null}
-              targetAgent={currentMessage?.targetAgent ?? null}
-              messageType={currentMessage?.messageType ?? null}
-              converged={councilConcluded && !playing}
-              onSelectAgent={(a) => {
-                setFilterAgent((p) => (p === a ? null : a));
-                setActiveIndex(0);
-                setMessageKey((k) => k + 1);
-              }}
-            />
-          </div>
-
-          {/* Roster header */}
-          <div className="flex items-center justify-between border-t border-white/[0.06] px-4 py-2.5">
-            <span className="font-mono text-[10px] uppercase tracking-[0.18em] text-white/25">Roster</span>
-            {filterAgent && (
+      {/* ── Participant strip ─────────────────────────────────────────────── */}
+      <div className="flex shrink-0 items-center gap-4 border-b border-white/[0.06] px-5 py-3 sm:px-7">
+        {/* Filter: agents */}
+        <div className="flex items-center gap-3">
+          {participants.map((a) => {
+            const isActive = filterAgent === a;
+            const count    = contributionCount[a] ?? 0;
+            return (
               <button
-                onClick={() => { setFilterAgent(null); setActiveIndex(0); setMessageKey((k) => k + 1); }}
-                className="font-mono text-[10px] text-white/35 transition-colors hover:text-white/70"
+                key={a}
+                type="button"
+                title={agentLabel(a)}
+                onClick={() => setFilterAgent((p) => (p === a ? null : a))}
+                className="flex flex-col items-center gap-0.5 transition-opacity"
+                style={{ opacity: filterAgent && !isActive ? 0.25 : 1 }}
               >
-                Clear
-              </button>
-            )}
-          </div>
-
-          {/* Agent list — single-line items */}
-          <div className="flex-1 overflow-y-auto px-3 pb-4">
-            {participatingAgents.map((agentType) => {
-              const isSpeaking = currentMessage?.authorAgent.toUpperCase() === agentType;
-              const isFiltered = filterAgent === agentType;
-              const count      = contributionsByAgent[agentType] ?? 0;
-              const color      = agentColor(agentType);
-
-              return (
-                <motion.button
-                  key={agentType}
-                  type="button"
-                  onClick={() => {
-                    setFilterAgent((p) => (p === agentType ? null : agentType));
-                    setActiveIndex(0);
-                    setMessageKey((k) => k + 1);
-                  }}
-                  className="group relative flex w-full items-center gap-3 rounded-lg px-2.5 py-2 text-left transition-colors"
-                  animate={{
-                    backgroundColor: isSpeaking
-                      ? agentColorAlpha(agentType, 0.08)
-                      : isFiltered
-                        ? "rgba(255,255,255,0.04)"
-                        : "transparent",
-                  }}
-                  transition={{ duration: 0.25 }}
-                >
-                  {/* Left color bar */}
-                  <motion.span
-                    aria-hidden
-                    className="absolute inset-y-[6px] left-0 w-[2px] rounded-r-full"
-                    animate={{ opacity: isSpeaking ? 1 : isFiltered ? 0.4 : 0, scaleY: isSpeaking ? 1 : 0.5 }}
-                    transition={{ duration: 0.2 }}
-                    style={{ background: color, transformOrigin: "center" }}
-                  />
-
-                  {/* Icon */}
-                  <AgentGlyph
-                    agentType={agentType}
-                    size={18}
-                    active={isSpeaking && playing}
-                    completed={!isSpeaking && count > 0}
-                  />
-
-                  {/* Agent name — single line */}
+                <AgentGlyph agentType={a} size={20} completed={!isActive} active={isActive} />
+                {count > 0 && (
                   <span
-                    className="flex-1 truncate text-[12px] font-medium leading-none"
-                    style={{ color: isSpeaking ? color : isFiltered ? agentColorAlpha(agentType, 0.9) : "rgba(255,255,255,0.65)" }}
+                    className="font-mono text-[9px] tabular-nums"
+                    style={{ color: agentColorAlpha(a, isActive ? 0.8 : 0.4) }}
                   >
-                    {AGENT_META[agentType]?.label ?? agentType}
+                    {count}
                   </span>
-
-                  {/* Status dot + exchange count */}
-                  <div className="flex shrink-0 items-center gap-2">
-                    {count > 0 && (
-                      <span
-                        className="font-mono text-[9.5px] tabular-nums"
-                        style={{ color: isSpeaking ? color : "rgba(255,255,255,0.3)" }}
-                      >
-                        {count}
-                      </span>
-                    )}
-                    <span
-                      className="h-2 w-2 rounded-full"
-                      style={{
-                        background: isSpeaking ? color : "rgba(255,255,255,0.1)",
-                      }}
-                    />
-                  </div>
-                </motion.button>
-              );
-            })}
-          </div>
-        </aside>
-
-        {/* CENTER — Debate Stage ──────────────────────────────────────────── */}
-        <main
-          className={`flex min-h-0 flex-col bg-black lg:flex ${
-            mobilePanel === "stage" ? "flex" : "hidden"
-          }`}
-        >
-          {/* Round tabs */}
-          <div className="flex shrink-0 items-center gap-1 border-b border-white/[0.06] px-6 sm:gap-0 sm:px-8">
-            {ROUND_META.map((r) => {
-              const active   = currentRound === r.round;
-              const hasRound = messages.some((m) => m.round === r.round);
-              const roundCount = messages.filter((m) => m.round === r.round).length;
-              return (
-                <button
-                  key={r.round}
-                  type="button"
-                  disabled={!hasRound}
-                  onClick={() => {
-                    const idx = visibleMessages.findIndex((m) => m.round === r.round);
-                    if (idx !== -1) goTo(idx);
-                  }}
-                  title={r.desc}
-                  className={`relative flex shrink-0 items-center gap-1.5 px-3 py-3 font-mono text-[11px] uppercase tracking-[0.12em] transition-colors sm:px-4 ${
-                    active ? "text-white" : hasRound ? "text-white/35 hover:text-white/70" : "cursor-default text-white/15"
-                  }`}
-                >
-                  {r.title}
-                  {hasRound && roundCount > 0 && (
-                    <span className="rounded-full bg-white/10 px-1.5 py-0.5 text-[9px] tabular-nums">
-                      {roundCount}
-                    </span>
-                  )}
-                  {active && (
-                    <motion.span
-                      layoutId="debate-round-line"
-                      transition={{ duration: 0.2, ease: ORACLE_EASE }}
-                      className="absolute inset-x-0 bottom-0 h-px"
-                      style={{ background: activeColor }}
-                    />
-                  )}
-                </button>
-              );
-            })}
-          </div>
-
-          {/* Stage */}
-          <div className="flex-1 overflow-y-auto">
-            <div className="px-6 py-8 lg:px-8 lg:py-10">
-
-              {/* Active argument */}
-              <AnimatePresence mode="wait">
-                {currentMessage && (
-                  <motion.article
-                    key={currentMessage.id}
-                    initial={{ opacity: 0, y: 14, filter: "blur(2px)" }}
-                    animate={{ opacity: 1, y: 0, filter: "blur(0px)" }}
-                    exit={{ opacity: 0, y: -10, filter: "blur(2px)" }}
-                    transition={{ duration: 0.3, ease: ORACLE_EASE }}
-                    style={{ borderLeft: `3px solid ${agentColor(currentMessage.authorAgent.toUpperCase())}`, paddingLeft: "1.25rem" }}
-                  >
-                    {/* Speaker header */}
-                    <div className="mb-5 flex items-start justify-between gap-4">
-                      <div className="flex items-center gap-3">
-                        {/* Animated glyph */}
-                        <motion.div
-                          key={`glyph-${messageKey}`}
-                          initial={{ scale: 0.7, opacity: 0 }}
-                          animate={{ scale: 1, opacity: 1 }}
-                          transition={{ duration: 0.35, ease: ORACLE_EASE }}
-                        >
-                          <AgentGlyph
-                            agentType={currentMessage.authorAgent.toUpperCase()}
-                            size={36}
-                            active={playing}
-                          />
-                        </motion.div>
-
-                        <div>
-                          <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                            <motion.span
-                              key={`name-${messageKey}`}
-                              initial={{ opacity: 0, x: -4 }}
-                              animate={{ opacity: 1, x: 0 }}
-                              transition={{ duration: 0.25, delay: 0.08, ease: ORACLE_EASE }}
-                              className="text-[15px] font-semibold"
-                              style={{ color: activeColor }}
-                            >
-                              {agentLabel(currentMessage.authorAgent)}
-                            </motion.span>
-
-                            {currentMessage.targetAgent && (
-                              <motion.span
-                                key={`target-${messageKey}`}
-                                initial={{ opacity: 0 }}
-                                animate={{ opacity: 1 }}
-                                transition={{ duration: 0.2, delay: 0.18 }}
-                                className="flex items-center gap-1.5"
-                              >
-                                <span className="font-mono text-[11px] text-white/25">→</span>
-                                <AgentGlyph
-                                  agentType={currentMessage.targetAgent.toUpperCase()}
-                                  size={16}
-                                  completed
-                                />
-                                <span
-                                  className="text-[13px]"
-                                  style={{ color: agentColorAlpha(currentMessage.targetAgent.toUpperCase(), 0.75) }}
-                                >
-                                  {agentLabel(currentMessage.targetAgent)}
-                                </span>
-                              </motion.span>
-                            )}
-                          </div>
-
-                          <motion.div
-                            initial={{ opacity: 0 }}
-                            animate={{ opacity: 1 }}
-                            transition={{ delay: 0.2 }}
-                            className="mt-0.5 font-mono text-[10px] uppercase tracking-[0.12em] text-white/30"
-                          >
-                            {currentMessage.messageType.toLowerCase()} · Round {currentMessage.round}
-                          </motion.div>
-                        </div>
-                      </div>
-
-                      {/* Resolution */}
-                      <span
-                        className={`mt-1 flex shrink-0 items-center gap-1.5 font-mono text-[10px] uppercase tracking-[0.1em] ${
-                          currentMessage.resolutionStatus.toUpperCase() === "RESOLVED"
-                            ? "text-white/50"
-                            : "text-white/18"
-                        }`}
-                      >
-                        <span
-                          className="h-1.5 w-1.5 rounded-full"
-                          style={{
-                            background:
-                              currentMessage.resolutionStatus.toUpperCase() === "RESOLVED"
-                                ? "rgba(255,255,255,0.5)"
-                                : "rgba(255,255,255,0.12)",
-                          }}
-                        />
-                        {currentMessage.resolutionStatus.toLowerCase()}
-                      </span>
-                    </div>
-
-                    {/* Body — typewriter during playback */}
-                    <motion.div
-                      key={`body-${messageKey}`}
-                      initial={{ opacity: 0 }}
-                      animate={{ opacity: 1 }}
-                      transition={{ delay: 0.25, duration: 0.2 }}
-                    >
-                      <TypewriterText
-                        text={currentMessage.content}
-                        playing={playing}
-                        color={activeColor}
-                      />
-                    </motion.div>
-
-                    {/* Evidence */}
-                    {currentEvidence.length > 0 && (
-                      <motion.div
-                        className="mt-7"
-                        initial={{ opacity: 0, y: 6 }}
-                        animate={{ opacity: 1, y: 0 }}
-                        transition={{ delay: 0.4, duration: 0.3 }}
-                      >
-                        <p className="mb-2.5 font-mono text-[10px] uppercase tracking-[0.16em] text-white/25">
-                          Supporting evidence
-                        </p>
-                        <div className="divide-y divide-white/[0.06] border-y border-white/[0.06]">
-                          {currentEvidence.map((ev) => {
-                            const open = expandedEvidenceId === ev.id;
-                            return (
-                              <button
-                                key={ev.id}
-                                type="button"
-                                onClick={() => setExpandedEvidenceId(open ? null : ev.id)}
-                                className="w-full py-3 text-left"
-                              >
-                                <div className="flex items-center justify-between gap-3">
-                                  <span className="text-[13px] font-medium text-white/80">{ev.title}</span>
-                                  <div className="flex shrink-0 items-center gap-2">
-                                    <span className="font-mono text-[10px] text-white/30">{ev.category.toLowerCase()}</span>
-                                    <ChevronDown
-                                      className={`h-3.5 w-3.5 text-white/30 transition-transform duration-200 ${open ? "rotate-180" : ""}`}
-                                    />
-                                  </div>
-                                </div>
-                                {open && (
-                                  <p className="mt-2 text-[13px] leading-relaxed text-white/55">
-                                    {ev.description}
-                                  </p>
-                                )}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </motion.div>
-                    )}
-
-                    {/* Linked replies */}
-                    {relatedResponses.length > 0 && (
-                      <motion.div
-                        className="mt-7"
-                        initial={{ opacity: 0, y: 6 }}
-                        animate={{ opacity: 1, y: 0 }}
-                        transition={{ delay: 0.5, duration: 0.3 }}
-                      >
-                        <p className="mb-2.5 font-mono text-[10px] uppercase tracking-[0.16em] text-white/25">
-                          Replies
-                        </p>
-                        <div className="space-y-2">
-                          {relatedResponses.slice(0, 2).map((resp) => (
-                            <button
-                              key={resp.id}
-                              type="button"
-                              onClick={() => {
-                                const idx = visibleMessages.findIndex((m) => m.id === resp.id);
-                                if (idx !== -1) goTo(idx);
-                              }}
-                              className="group flex w-full items-start gap-3 border-l border-white/10 py-1 pl-4 text-left transition-all hover:border-white/40"
-                            >
-                              <div className="min-w-0 flex-1">
-                                <span className="text-[12px] font-medium text-white/60 group-hover:text-white">
-                                  {agentLabel(resp.authorAgent)}
-                                </span>
-                                <span className="ml-2 font-mono text-[10px] capitalize text-white/25">
-                                  {resp.messageType.toLowerCase()}
-                                </span>
-                                <p className="mt-0.5 line-clamp-1 text-[12px] text-white/40">
-                                  {resp.content}
-                                </p>
-                              </div>
-                              <ArrowRight className="mt-1 h-3.5 w-3.5 shrink-0 text-white/20 transition group-hover:text-white/60" />
-                            </button>
-                          ))}
-                        </div>
-                      </motion.div>
-                    )}
-                  </motion.article>
                 )}
-              </AnimatePresence>
+              </button>
+            );
+          })}
+        </div>
 
-              {/* Interventions */}
-              {interventions.length > 0 && (
-                <section className="mt-10 space-y-6 border-t border-white/[0.06] pt-8">
-                  <p className="font-mono text-[10px] uppercase tracking-[0.18em] text-white/25">Your interventions</p>
-                  {interventions.map((item) => (
-                    <motion.div
-                      key={item.id}
-                      initial={{ opacity: 0, y: 6 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      className="border-l-2 border-white/20 pl-5"
-                    >
-                      <p className="font-mono text-[10px] uppercase tracking-[0.12em] text-white/35">
-                        {item.mode === "challenge" && item.targetAgent
-                          ? `Challenged ${agentLabel(item.targetAgent)}`
-                          : item.mode === "what_if"
-                            ? "What-if constraint"
-                            : "Asked the council"}
-                      </p>
-                      <p className="mt-1.5 text-[13.5px] font-semibold text-white">{item.prompt}</p>
-                      <p className="mt-2.5 text-[13.5px] leading-relaxed text-white/65">{item.answer}</p>
-                      {item.suggestions.length > 0 && (
-                        <div className="mt-3 flex flex-wrap gap-3">
-                          {item.suggestions.map((s) => (
-                            <button
-                              key={s}
-                              type="button"
-                              onClick={() => submitIntervention(s)}
-                              className="text-[12px] text-white/40 underline decoration-white/15 underline-offset-4 transition hover:text-white/80"
-                            >
-                              {s}
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                    </motion.div>
-                  ))}
-                </section>
-              )}
+        {/* Filter: type */}
+        {messageTypes.length > 1 && (
+          <div className="ml-auto flex items-center gap-1">
+            {messageTypes.map((t) => (
+              <button
+                key={t}
+                type="button"
+                onClick={() => setFilterType((p) => (p === t ? null : t))}
+                className={`rounded-full border px-2.5 py-0.5 font-mono text-[9px] uppercase tracking-[0.1em] transition-colors ${
+                  filterType === t
+                    ? "border-white/20 bg-white/[0.07] text-white/80"
+                    : "border-white/[0.07] text-white/30 hover:text-white/55"
+                }`}
+              >
+                {t.toLowerCase()}
+              </button>
+            ))}
+          </div>
+        )}
 
-              {/* Transcript */}
-              <section className="mt-10 border-t border-white/[0.06] pt-8">
-                <div className="mb-4 flex items-center justify-between">
-                  <p className="font-mono text-[10px] uppercase tracking-[0.18em] text-white/25">Transcript</p>
-                  <span className="font-mono text-[10px] text-white/20">{visibleMessages.length} exchanges</span>
-                </div>
-                <div ref={transcriptRef}>
-                  {visibleMessages.map((m, idx) => (
-                    <div key={m.id} data-current={currentMessage?.id === m.id ? "true" : undefined}>
-                      <TranscriptRow
-                        m={m}
-                        isCurrent={currentMessage?.id === m.id}
+        {/* Clear */}
+        {(filterAgent || filterType) && (
+          <button
+            type="button"
+            onClick={() => { setFilterAgent(null); setFilterType(null); }}
+            className="ml-1 font-mono text-[9px] uppercase tracking-[0.1em] text-white/25 hover:text-white/55"
+          >
+            Clear
+          </button>
+        )}
+      </div>
+
+      {/* ── Argument feed ─────────────────────────────────────────────────── */}
+      <div ref={scrollRef} className="flex-1 overflow-y-auto">
+        <div className="mx-auto max-w-2xl px-5 py-6 sm:px-8">
+
+          {visibleMessages.length === 0 ? (
+            <p className="py-10 text-center font-mono text-[11px] uppercase tracking-[0.14em] text-white/25">
+              No messages match this filter.
+            </p>
+          ) : (
+            <div className="space-y-3">
+              {/* Round section headers */}
+              {(() => {
+                const els: React.ReactNode[] = [];
+                let lastRound = -1;
+                visibleMessages.forEach((m, idx) => {
+                  if (m.round !== lastRound) {
+                    lastRound = m.round;
+                    const meta = ROUND_META.find((r) => r.round === m.round);
+                    els.push(
+                      <div key={`round-${m.round}`} className={`flex items-center gap-3 ${idx > 0 ? "mt-6 pt-6 border-t border-white/[0.06]" : ""}`}>
+                        <span className="font-mono text-[10px] uppercase tracking-[0.2em] text-white/25">
+                          {String(m.round).padStart(2, "0")} · {meta?.title ?? `Round ${m.round}`}
+                        </span>
+                        <span className="h-px flex-1 bg-white/[0.05]" />
+                        <span className="font-mono text-[9px] text-white/15">{roundCounts[m.round] ?? 0}</span>
+                      </div>
+                    );
+                  }
+                  const isCurrent = currentMsg?.id === m.id;
+                  els.push(
+                    <div key={m.id} data-current={isCurrent ? "true" : undefined}>
+                      <ArgumentCard
+                        message={m}
+                        allMessages={messages}
+                        findingsById={findingsById}
+                        isCurrent={isCurrent}
                         isPlaying={playing}
+                        messageKey={messageKey}
                         onClick={() => goTo(idx)}
                       />
                     </div>
-                  ))}
-                </div>
-              </section>
+                  );
+                });
+                return els;
+              })()}
+            </div>
+          )}
 
-              {/* Verdict CTA */}
-              {councilConcluded && onRevealVerdict && (
+          {/* Interventions */}
+          {interventions.length > 0 && (
+            <div className="mt-8 space-y-4 border-t border-white/[0.06] pt-8">
+              <p className="font-mono text-[9px] uppercase tracking-[0.18em] text-white/25">Your interventions</p>
+              {interventions.map((item) => (
                 <motion.div
-                  initial={{ opacity: 0, y: 10 }}
+                  key={item.id}
+                  initial={{ opacity: 0, y: 6 }}
                   animate={{ opacity: 1, y: 0 }}
-                  transition={{ duration: 0.35, ease: ORACLE_EASE }}
-                  className="mt-10 flex flex-col items-start justify-between gap-4 border-t border-white/[0.06] pt-8 sm:flex-row sm:items-center"
+                  className="border-l-2 border-white/15 pl-4"
                 >
-                  <div>
-                    <p className="font-serif text-[20px] font-normal text-white">
-                      The council has reached its conclusions.
-                    </p>
-                    <p className="mt-1 text-[12px] text-white/40">
-                      {findings.length} findings · {messages.length} exchanges · {unresolvedChallenges.length} open
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={onRevealVerdict}
-                    className="inline-flex shrink-0 items-center gap-2 rounded-lg bg-white px-5 py-2.5 font-mono text-[11px] tracking-[0.08em] text-black transition-opacity hover:opacity-90"
-                  >
-                    Read verdict
-                    <ArrowRight className="h-3.5 w-3.5" />
-                  </button>
+                  <p className="font-mono text-[9px] uppercase tracking-[0.12em] text-white/30">
+                    {item.mode === "challenge" && item.targetAgent
+                      ? `Challenged ${agentLabel(item.targetAgent)}`
+                      : item.mode === "what_if" ? "What-if" : "Council"}
+                  </p>
+                  <p className="mt-1 text-[13px] font-semibold text-white">{item.prompt}</p>
+                  <p className="mt-1.5 text-[13px] leading-relaxed text-white/65">{item.answer}</p>
+                  {item.suggestions.length > 0 && (
+                    <div className="mt-2 flex flex-wrap gap-2">
+                      {item.suggestions.map((s) => (
+                        <button key={s} type="button" onClick={() => submit(s)}
+                          className="text-[12px] text-white/35 underline underline-offset-2 decoration-white/15 hover:text-white/70"
+                        >{s}</button>
+                      ))}
+                    </div>
+                  )}
                 </motion.div>
-              )}
+              ))}
             </div>
-          </div>
+          )}
 
-          {/* Participation bar */}
-          <div className="shrink-0 border-t border-white/[0.06] bg-[#040404] px-6 py-4 sm:px-10">
-            <div className="mx-auto max-w-[680px]">
-              <form
-                onSubmit={(e) => { e.preventDefault(); submitIntervention(); }}
-                className="overflow-hidden rounded-xl border border-white/[0.08] bg-[#0C0C0C] transition-colors focus-within:border-white/20"
+          {/* Verdict CTA */}
+          {councilDone && onRevealVerdict && (
+            <motion.div
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.35, ease: ORACLE_EASE }}
+              className="mt-10 flex flex-col items-start justify-between gap-4 border-t border-white/[0.08] pt-8 sm:flex-row sm:items-center"
+            >
+              <div>
+                <p className="font-serif text-[19px] text-white">The council has concluded.</p>
+                <p className="mt-1 text-[12px] text-white/35">{findings.length} findings · {messages.length} exchanges · {unresolvedCount} unresolved</p>
+              </div>
+              <button
+                type="button"
+                onClick={onRevealVerdict}
+                className="inline-flex shrink-0 items-center gap-2 rounded-lg bg-white px-5 py-2.5 font-mono text-[11px] tracking-[0.08em] text-black transition-opacity hover:opacity-90"
               >
-                <div className="flex items-center gap-2 px-4 py-3">
-                  <input
-                    value={input}
-                    onChange={(e) => setInput(e.target.value)}
-                    placeholder={
-                      mode === "challenge" && currentMessage
-                        ? `Challenge ${agentLabel(currentMessage.authorAgent)}'s argument…`
-                        : mode === "what_if"
-                          ? "Introduce a new constraint or assumption…"
-                          : "Ask the council a question…"
-                    }
-                    className="flex-1 bg-transparent text-[13px] text-white placeholder:text-white/25 focus:outline-none"
-                  />
-                  <button
-                    type="submit"
-                    disabled={!input.trim() || askMutation.isPending}
-                    aria-label="Send"
-                    className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-white text-black transition-opacity hover:opacity-90 disabled:opacity-25"
-                  >
-                    {askMutation.isPending
-                      ? <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      : <ArrowUp className="h-3.5 w-3.5" />}
-                  </button>
-                </div>
-                <div className="flex items-center gap-5 border-t border-white/[0.06] px-4 py-2">
-                  {([["challenge", "Challenge"], ["what_if", "What if"], ["council", "Ask council"]] as const).map(([m, label]) => (
-                    <button
-                      key={m}
-                      type="button"
-                      onClick={() => setMode(m)}
-                      className={`font-mono text-[10px] uppercase tracking-[0.1em] transition-colors ${
-                        mode === m ? "text-white" : "text-white/30 hover:text-white/60"
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-              </form>
-            </div>
-          </div>
-        </main>
+                Read verdict <ArrowRight className="h-3.5 w-3.5" />
+              </button>
+            </motion.div>
+          )}
 
-        {/* RIGHT — Brief ──────────────────────────────────────────────────── */}
-        <aside
-          className={`flex min-h-0 flex-col border-l border-white/[0.06] bg-[#040404] lg:flex ${
-            mobilePanel === "brief" ? "flex" : "hidden"
-          }`}
+          {/* Bottom padding for composer */}
+          <div className="h-6" />
+        </div>
+      </div>
+
+      {/* ── Sticky composer ───────────────────────────────────────────────── */}
+      <div className="shrink-0 border-t border-white/[0.06] bg-black px-5 py-3 sm:px-7">
+        <form
+          onSubmit={(e) => { e.preventDefault(); submit(); }}
+          className="overflow-hidden rounded-xl border border-white/[0.08] bg-[#0C0C0C] transition-colors focus-within:border-white/18"
         >
-          <div className="flex-1 overflow-y-auto">
-            {/* Section: Session brief / metrics */}
-            <div className="px-5 pb-5 pt-5">
-              <p className="mb-4 text-[10px] uppercase tracking-widest text-white/30">Session</p>
-              <div className="grid grid-cols-3 gap-3">
-                <Metric value={avgConfidence !== null ? `${avgConfidence}%` : "—"} label="Evidence" />
-                <Metric value={resolvedCount}                label="Resolved" />
-                <Metric value={unresolvedChallenges.length} label="Open" />
-              </div>
-              <div className="mt-4 h-px w-full overflow-hidden bg-white/[0.07]">
-                <motion.div
-                  className="h-full"
-                  animate={{ width: `${avgConfidence ?? 0}%` }}
-                  transition={{ duration: 1, ease: ORACLE_EASE }}
-                  style={{ background: currentAgent ? agentColor(currentAgent) : activeColor }}
-                />
-              </div>
-            </div>
-
-            {/* Section: Open challenges */}
-            <div className="px-5 pb-5">
-              <div className="border-t border-white/10 pb-3 pt-5">
-                <p className="text-[10px] uppercase tracking-widest text-white/30">
-                  Open challenges · {unresolvedChallenges.length}
-                </p>
-              </div>
-              {unresolvedChallenges.length === 0 ? (
-                <p className="text-[12px] text-white/25">None.</p>
-              ) : (
-                <div className="space-y-3">
-                  {unresolvedChallenges.slice(0, 4).map((c) => (
-                    <button
-                      key={c.id}
-                      type="button"
-                      onClick={() => {
-                        const idx = visibleMessages.findIndex((m) => m.id === c.id);
-                        if (idx !== -1) { goTo(idx); setMobilePanel("stage"); }
-                      }}
-                      className="group w-full text-left"
-                    >
-                      <p className="font-mono text-[10px] uppercase tracking-[0.1em] text-white/30 group-hover:text-white/55"
-                        style={{ color: agentColorAlpha(c.authorAgent.toUpperCase(), 0.5) }}
-                      >
-                        {agentLabel(c.authorAgent)}
-                        {c.targetAgent ? ` → ${agentLabel(c.targetAgent)}` : ""}
-                      </p>
-                      <p className="mt-0.5 line-clamp-2 text-[12px] leading-snug text-white/55 group-hover:text-white/80">
-                        {c.content}
-                      </p>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            {/* Section: Key discoveries */}
-            {keyDiscoveries.length > 0 && (
-              <div className="px-5 pb-5">
-                <div className="border-t border-white/10 pb-3 pt-5">
-                  <p className="text-[10px] uppercase tracking-widest text-white/30">Key discoveries</p>
-                </div>
-                <div className="space-y-3">
-                  {keyDiscoveries.map((f) => (
-                    <div key={f.id}>
-                      <div className="flex items-baseline justify-between gap-2">
-                        <span className="text-[12.5px] font-medium leading-snug text-white/75">{f.title}</span>
-                        {typeof f.confidence === "number" && f.confidence > 0 && (
-                          <span className="shrink-0 font-mono text-[10px] tabular-nums text-white/25">
-                            {Math.round(f.confidence * 100)}%
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {/* Risks */}
-            {riskFindings.length > 0 && (
-              <div className="px-5 pb-5">
-                <div className="border-t border-white/10 pb-3 pt-5">
-                  <p className="text-[10px] uppercase tracking-widest text-white/30">Risks · {riskFindings.length}</p>
-                </div>
-                <div className="space-y-3">
-                  {riskFindings.slice(0, 3).map((r) => (
-                    <div key={r.id}>
-                      <p className="text-[12.5px] font-medium text-white/75">{r.title}</p>
-                      <p className="mt-0.5 line-clamp-2 text-[11.5px] leading-relaxed text-white/40">{r.description}</p>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
+          <div className="flex items-center gap-2 px-3.5 py-2.5">
+            <input
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              placeholder={
+                mode === "challenge" && currentMsg
+                  ? `Challenge ${agentLabel(currentMsg.authorAgent)}'s argument…`
+                  : mode === "what_if"
+                    ? "Introduce a new assumption or constraint…"
+                    : "Ask the council a question…"
+              }
+              className="flex-1 bg-transparent text-[13px] text-white placeholder:text-white/22 focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={!input.trim() || askMutation.isPending}
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-white text-black transition-opacity hover:opacity-90 disabled:opacity-20"
+            >
+              {askMutation.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ArrowUp className="h-3.5 w-3.5" />}
+            </button>
           </div>
-        </aside>
-
+          <div className="flex items-center gap-4 border-t border-white/[0.05] px-3.5 py-1.5">
+            {([["challenge", "Challenge"], ["what_if", "What if"], ["council", "Ask council"]] as const).map(([m, label]) => (
+              <button key={m} type="button" onClick={() => setMode(m)}
+                className={`font-mono text-[9.5px] uppercase tracking-[0.1em] transition-colors ${mode === m ? "text-white/80" : "text-white/25 hover:text-white/55"}`}
+              >{label}</button>
+            ))}
+          </div>
+        </form>
       </div>
     </div>
   );
@@ -1269,45 +893,22 @@ export function DebateView({
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
-function ControlBtn({
-  children,
-  onClick,
-  disabled,
-  title,
-  "aria-label": ariaLabel,
-}: {
-  children: React.ReactNode;
-  onClick?: () => void;
-  disabled?: boolean;
-  title?: string;
-  "aria-label"?: string;
-}) {
+function CtrlBtn({
+  children, onClick, disabled, title, "aria-label": al,
+}: { children: React.ReactNode; onClick?: () => void; disabled?: boolean; title?: string; "aria-label"?: string }) {
   return (
     <button
-      type="button"
-      onClick={onClick}
-      disabled={disabled}
-      title={title}
-      aria-label={ariaLabel}
-      className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-white/50 transition-colors hover:bg-white/[0.06] hover:text-white disabled:opacity-20"
+      type="button" onClick={onClick} disabled={disabled} title={title} aria-label={al}
+      className="inline-flex h-7 items-center gap-1.5 rounded-full px-2 text-white/45 transition-colors hover:bg-white/[0.07] hover:text-white disabled:opacity-20"
     >
       {children}
     </button>
   );
 }
 
-function Metric({ value, label }: { value: string | number; label: string }) {
-  return (
-    <div>
-      <span className="block font-mono text-[20px] font-light tabular-nums leading-none text-white">{value}</span>
-      <span className="mt-1 block font-mono text-[9.5px] uppercase tracking-[0.14em] text-white/30">{label}</span>
-    </div>
-  );
-}
-
 export function Empty({ text }: { text: string }) {
   return (
-    <div className="flex h-52 items-center justify-center border border-dashed border-white/[0.07] px-6 text-center font-mono text-[11px] uppercase tracking-[0.12em] text-white/20">
+    <div className="flex h-48 items-center justify-center border border-dashed border-white/[0.07] text-center font-mono text-[10px] uppercase tracking-[0.12em] text-white/20">
       {text}
     </div>
   );
