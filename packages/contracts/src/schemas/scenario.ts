@@ -34,7 +34,18 @@ export const SimulationRunSchema = z.object({
   createdAt: z.string(),
 });
 
+export const AgentPerspectiveSchema = z.object({
+  agent: z.string(),
+  take: z.string(),
+});
+
+export const ScenarioPerspectivesSchema = z.object({
+  perspectives: z.array(AgentPerspectiveSchema).max(8),
+});
+
 export type ScenarioType = z.infer<typeof ScenarioTypeSchema>;
 export type Scenario = z.infer<typeof ScenarioSchema>;
 export type CreateBranchInput = z.infer<typeof CreateBranchSchema>;
 export type SimulationRun = z.infer<typeof SimulationRunSchema>;
+export type AgentPerspective = z.infer<typeof AgentPerspectiveSchema>;
+export type ScenarioPerspectives = z.infer<typeof ScenarioPerspectivesSchema>;
