@@ -37,7 +37,7 @@ async function bootstrap() {
     credentials: true,
   });
   app.enableShutdownHooks();
-  const port = Number(process.env.API_PORT ?? 8080);
+  const port = Number(process.env.PORT ?? process.env.API_PORT ?? 8080);
   await app.listen(port);
 }
 void bootstrap();
