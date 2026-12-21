@@ -30,6 +30,9 @@ interface Draft {
   raw: string;
   title: string;
   objective: string;
+  category?: string;
+  assumptions: string[];
+  clarifyingQuestions: string[];
 }
 
 export function EntryScreen() {
@@ -39,6 +42,7 @@ export function EntryScreen() {
   const [focused, setFocused] = useState(false);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [activating, setActivating] = useState(false);
+  const [interpreting, setInterpreting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
@@ -62,19 +66,44 @@ export function EntryScreen() {
     });
   };
 
-  const interpret = (rawInput?: string) => {
+  const interpret = async (rawInput?: string) => {
     const trimmed = (rawInput ?? value).trim();
     if (trimmed.length < 10) {
       setError("Describe the decision in at least a sentence.");
       return;
     }
     setError(null);
-    const firstLine = trimmed.split("\n")[0].trim();
-    const title =
-      firstLine.length > 3 && firstLine.length <= 96
-        ? firstLine
-        : `${firstLine.slice(0, 88)}…`;
-    setDraft({ raw: trimmed, title, objective: trimmed });
+    setInterpreting(true);
+
+    // LLM interpretation — falls back to local parsing when unavailable
+    // (offline, mock without fixture, or signed-out 401).
+    try {
+      const result = await api.post<{
+        title: string;
+        objective: string;
+        category?: string;
+        assumptions: string[];
+        clarifyingQuestions: string[];
+      }>("/decisions/interpret", { text: trimmed });
+      setDraft({
+        raw: trimmed,
+        title: result.title || fallbackTitle(trimmed),
+        objective: result.objective || trimmed,
+        category: result.category,
+        assumptions: result.assumptions ?? [],
+        clarifyingQuestions: result.clarifyingQuestions ?? [],
+      });
+    } catch {
+      setDraft({
+        raw: trimmed,
+        title: fallbackTitle(trimmed),
+        objective: trimmed,
+        assumptions: [],
+        clarifyingQuestions: [],
+      });
+    } finally {
+      setInterpreting(false);
+    }
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -93,10 +122,18 @@ export function EntryScreen() {
     setActivating(true);
     setError(null);
     try {
+      const VALID_CATEGORIES = [
+        "business", "career", "finance", "health",
+        "education", "technology", "personal", "other",
+      ];
       const decision = await api.post<{ id: string }>("/decisions", {
         title: draft.title,
         description: draft.raw,
         objective: draft.objective,
+        ...(draft.category && VALID_CATEGORIES.includes(draft.category)
+          ? { category: draft.category }
+          : {}),
+        ...(draft.assumptions.length > 0 ? { constraints: draft.assumptions } : {}),
       });
       const analysis = await api.post<{ id: string }>("/analyses", {
         decisionId: decision.id,
@@ -110,7 +147,7 @@ export function EntryScreen() {
     }
   };
 
-  const canSubmit = value.trim().length > 0 && !loading;
+  const canSubmit = value.trim().length > 0 && !loading && !interpreting;
 
   return (
     <main className="relative flex flex-1 flex-col items-center justify-center bg-black px-6 pb-24 pt-8 sm:px-10">
@@ -209,7 +246,7 @@ export function EntryScreen() {
                   </span>
                   <button
                     type="button"
-                    onClick={() => interpret()}
+                    onClick={() => void interpret()}
                     disabled={!canSubmit}
                     className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 font-mono text-[11px] tracking-[0.08em] transition-all duration-150 ${
                       canSubmit
@@ -217,7 +254,7 @@ export function EntryScreen() {
                         : "cursor-not-allowed bg-white/8 text-white/25"
                     }`}
                   >
-                    {loading ? (
+                    {loading || interpreting ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     ) : (
                       <>Investigate</>
@@ -282,7 +319,50 @@ export function EntryScreen() {
                     {draft.raw}
                   </p>
                 )}
+                {draft.objective !== draft.raw && (
+                  <p className="mt-3 max-w-xl text-[14px] leading-relaxed text-white/60">
+                    {draft.objective}
+                  </p>
+                )}
               </div>
+
+              {/* Assumptions surfaced by interpretation */}
+              {draft.assumptions.length > 0 && (
+                <div>
+                  <p className="mb-3 font-mono text-[10px] uppercase tracking-[0.18em] text-white/25">
+                    Assumptions ORACLE is making
+                  </p>
+                  <ul className="space-y-1.5">
+                    {draft.assumptions.map((a, i) => (
+                      <li key={i} className="flex items-start gap-2.5 text-[13px] text-white/55">
+                        <span className="mt-1.5 h-1 w-1 shrink-0 rotate-45 bg-white/40" />
+                        {a}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {/* Optional clarifying questions */}
+              {draft.clarifyingQuestions.length > 0 && (
+                <div>
+                  <p className="mb-3 font-mono text-[10px] uppercase tracking-[0.18em] text-white/25">
+                    Worth knowing (optional)
+                  </p>
+                  <ul className="space-y-1.5">
+                    {draft.clarifyingQuestions.map((q, i) => (
+                      <li key={i} className="flex items-start gap-2.5 text-[13px] text-white/55">
+                        <span className="mt-0.5 font-mono text-[10px] text-white/30">?</span>
+                        {q}
+                      </li>
+                    ))}
+                  </ul>
+                  <p className="mt-2 text-[11px] text-white/30">
+                    Agents will proceed with stated assumptions — you can refine details with
+                    ORACLE after the verdict.
+                  </p>
+                </div>
+              )}
 
               {/* Agent roster */}
               <div>
@@ -361,6 +441,13 @@ export function EntryScreen() {
       </div>
     </main>
   );
+}
+
+function fallbackTitle(text: string): string {
+  const firstLine = text.split("\n")[0].trim();
+  return firstLine.length > 3 && firstLine.length <= 96
+    ? firstLine
+    : `${firstLine.slice(0, 88)}${firstLine.length > 88 ? "…" : ""}`;
 }
 
 function describeError(e: unknown): string {

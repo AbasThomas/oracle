@@ -82,7 +82,7 @@ ${OUTPUT_CONTRACT}`;
         model: process.env.MODEL_SPECIALIST,
         system: this.systemPrompt,
         temperature: 0.3,
-        maxTokens: 4096,
+        maxTokens: 3072,
         fixture:
           this.provider.name === "mock" ? specialistFixture("RESEARCHER", input) : undefined,
       }),

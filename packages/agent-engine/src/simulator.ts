@@ -79,7 +79,7 @@ Respond with JSON: {"scenarios":[{"name","scenarioType","description","assumptio
         system:
           "You are the SIMULATOR agent in ORACLE. You generate structured scenario drafts whose measurable variables will be evaluated by a deterministic simulation engine. You propose assumptions; you do not compute outcomes.",
         temperature: 0.5,
-        maxTokens: 4096,
+        maxTokens: 3072,
         fixture:
           this.provider.name === "mock"
             ? simulatorFixture({ decisionTitle: input.decision.title })

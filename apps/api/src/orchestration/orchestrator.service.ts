@@ -32,6 +32,7 @@ import { Prisma } from '../generated/prisma';
 const PROMPT_VERSION = 'agent-prompts@1.0.0';
 const MAX_AGENT_ATTEMPTS = 2;
 const DEBATE_ROUNDS = 2;
+const DEBATE_CONCURRENCY = 3;
 
 const CATEGORY_MAP: Record<string, 'OPPORTUNITY' | 'RISK' | 'ASSUMPTION' | 'WEAKNESS' | 'RECOMMENDATION'> = {
   opportunity: 'OPPORTUNITY',
@@ -349,14 +350,31 @@ export class OrchestratorService {
 
       if (round === 1) {
         // Challenger agents probe the findings of producer agents.
+        // Turns run with bounded concurrency — each is an independent LLM call.
+        const turns: {
+          challenger: AgentType;
+          target: AgentType;
+          selected: DebateFindingRef[];
+        }[] = [];
         for (const challenger of CHALLENGERS) {
           for (const target of DEBATE_TARGETS) {
             const targetFindings = findings.filter((f) => f.agent === agentName(target));
             if (targetFindings.length === 0) continue;
-            const selected = pickChallengeTargets(targetFindings);
-            await this.generateDebateTurn(analysisId, ctx, challenger, target, selected, 1, 'challenge');
+            turns.push({ challenger, target, selected: pickChallengeTargets(targetFindings) });
           }
         }
+        await mapWithConcurrency(turns, DEBATE_CONCURRENCY, async (t) => {
+          if (await this.isCancelled(analysisId)) return;
+          await this.generateDebateTurn(
+            analysisId,
+            ctx,
+            t.challenger,
+            t.target,
+            t.selected,
+            1,
+            'challenge'
+          );
+        });
       } else {
         // Round 2: authors respond to the challenges they received.
         const round1 = await this.prisma.debateMessage.findMany({
@@ -370,24 +388,35 @@ export class OrchestratorService {
           list.push(m);
           byTarget.set(m.targetAgent, list);
         }
+        const responses: {
+          authorType: AgentType;
+          challenges: { authorAgent: string; content: string; referencedFindingId: string }[];
+        }[] = [];
         for (const [targetName, msgs] of byTarget) {
           const authorType = DEBATE_TARGETS.find((t) => agentName(t) === targetName);
           if (!authorType) continue;
+          responses.push({
+            authorType,
+            challenges: msgs.map((c) => ({
+              authorAgent: c.authorAgent,
+              content: c.content,
+              referencedFindingId: (c.referencedFindings as string[] | null)?.[0] ?? '',
+            })),
+          });
+        }
+        await mapWithConcurrency(responses, DEBATE_CONCURRENCY, async (r) => {
+          if (await this.isCancelled(analysisId)) return;
           await this.generateDebateTurn(
             analysisId,
             ctx,
-            authorType,
+            r.authorType,
             null,
             [],
             2,
             'response',
-            msgs.map((c) => ({
-              authorAgent: c.authorAgent,
-              content: c.content,
-              referencedFindingId: (c.referencedFindings as string[] | null)?.[0] ?? '',
-            }))
+            r.challenges
           );
-        }
+        });
       }
     }
 
@@ -750,6 +779,22 @@ const CHALLENGE_PRIORITY: Record<string, number> = {
   opportunity: 3,
   recommendation: 4,
 };
+
+/** Runs async tasks with a bounded concurrency limit, preserving order of completion irrelevant. */
+async function mapWithConcurrency<T>(
+  items: T[],
+  limit: number,
+  fn: (item: T) => Promise<void>
+): Promise<void> {
+  let index = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (index < items.length) {
+      const item = items[index++];
+      await fn(item);
+    }
+  });
+  await Promise.all(workers);
+}
 
 function pickChallengeTargets(findings: DebateFindingRef[]): DebateFindingRef[] {
   return [...findings]

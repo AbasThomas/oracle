@@ -126,7 +126,7 @@ Respond with JSON: {"summary","assessment","strengths":[],"weaknesses":[],"risks
       system:
         "You are the JUDGE agent in ORACLE. You evaluate multi-agent investigations and produce a rigorous, honest verdict. You do not invent facts.",
       temperature: 0.3,
-      maxTokens: 4096,
+      maxTokens: 3072,
       fixture:
         this.provider.name === "mock"
           ? judgeFixture({ decisionTitle: input.decision.title })

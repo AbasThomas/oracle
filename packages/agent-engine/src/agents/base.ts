@@ -28,7 +28,7 @@ export abstract class BaseAgent implements Agent {
         model,
         system: this.systemPrompt,
         temperature: 0.4,
-        maxTokens: 4096,
+        maxTokens: 2048,
         fixture: this.provider.name === "mock" ? specialistFixture(this.type, input) : undefined,
       }
     );

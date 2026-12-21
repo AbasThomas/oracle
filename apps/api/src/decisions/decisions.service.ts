@@ -56,7 +56,11 @@ Never invent facts about the user's situation.`,
       }
     );
 
-    return result;
+    return {
+      ...result,
+      assumptions: result.assumptions ?? [],
+      clarifyingQuestions: result.clarifyingQuestions ?? [],
+    };
   }
 
   async create(userId: string, input: CreateDecisionInput) {

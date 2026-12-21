@@ -9,21 +9,31 @@ import type { CreateAnalysisInput } from '@oracle/contracts';
 import { TERMINAL_ANALYSIS_STATUSES } from '@oracle/shared';
 import { PrismaService } from '../prisma/prisma.service';
 import { OrchestratorService } from '../orchestration/orchestrator.service';
+import { RateLimitStore } from '../common/rate-limit.store';
 
 const MAX_ANALYSES_PER_WINDOW = 5;
 const RATE_WINDOW_MS = 60 * 60 * 1000;
 
 @Injectable()
 export class AnalysesService {
-  private readonly creationTimestamps = new Map<string, number[]>();
-
   constructor(
     private readonly prisma: PrismaService,
-    private readonly orchestrator: OrchestratorService
+    private readonly orchestrator: OrchestratorService,
+    private readonly rateLimit: RateLimitStore
   ) {}
 
   async create(userId: string, input: CreateAnalysisInput) {
-    this.assertRateLimit(userId);
+    const allowed = await this.rateLimit.hit(
+      `analysis:create:${userId}`,
+      RATE_WINDOW_MS,
+      MAX_ANALYSES_PER_WINDOW
+    );
+    if (!allowed) {
+      throw new HttpException(
+        'Too many analyses created. Please try again later.',
+        HttpStatus.TOO_MANY_REQUESTS
+      );
+    }
     const decision = await this.prisma.decision.findFirst({
       where: { id: input.decisionId, userId },
     });
@@ -45,27 +55,7 @@ export class AnalysesService {
       },
     });
 
-    const now = Date.now();
-    const window = (this.creationTimestamps.get(userId) ?? []).filter(
-      (t) => now - t < RATE_WINDOW_MS
-    );
-    window.push(now);
-    this.creationTimestamps.set(userId, window);
-
     return analysis;
-  }
-
-  private assertRateLimit(userId: string): void {
-    const now = Date.now();
-    const window = (this.creationTimestamps.get(userId) ?? []).filter(
-      (t) => now - t < RATE_WINDOW_MS
-    );
-    if (window.length >= MAX_ANALYSES_PER_WINDOW) {
-      throw new HttpException(
-        'Too many analyses created. Please try again later.',
-        HttpStatus.TOO_MANY_REQUESTS
-      );
-    }
   }
 
   async list(

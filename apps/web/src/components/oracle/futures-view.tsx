@@ -20,8 +20,9 @@ import {
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import { api } from "@/lib/api";
-import { formatMoney, type CompareRow, type Scenario } from "@/lib/oracle";
+import { formatMoney, AGENT_META, type CompareRow, type Scenario } from "@/lib/oracle";
 import { agentColorAlpha } from "@/lib/agent-colors";
+import { AgentGlyph } from "./agent-glyph";
 import { ORACLE_EASE } from "./motion-primitives";
 import {
   ArrowRight,
@@ -388,6 +389,20 @@ export function FuturesView({
     enabled: compareIds.size >= 2 && showCompare,
   });
 
+  // Scenario-specific agent perspectives — generated lazily on selection,
+  // cached server-side inside the scenario's outcomes.
+  const { data: perspectives, isFetching: perspectivesLoading } = useQuery({
+    queryKey: ["perspectives", selectedId],
+    queryFn: () =>
+      api.post<{ perspectives: { agent: string; take: string }[] }>(
+        `/scenarios/${selectedId}/perspectives`,
+        {}
+      ),
+    enabled: !!selectedId,
+    staleTime: Infinity,
+    retry: 1,
+  });
+
   const { nodes, edges } = useMemo(
     () => buildLayout(scenarios ?? [], decisionTitle, selectedId, compareIds),
     [scenarios, decisionTitle, selectedId, compareIds],
@@ -713,6 +728,43 @@ export function FuturesView({
                     </div>
                   </div>
                 )}
+
+                {/* Agent perspectives on this future */}
+                <div>
+                  <p className="mb-2.5 font-mono text-[9.5px] uppercase tracking-[0.16em] text-white/30">
+                    Agent perspectives
+                  </p>
+                  {perspectivesLoading && !perspectives ? (
+                    <p className="font-mono text-[10px] uppercase tracking-[0.12em] text-white/25">
+                      Agents are weighing this future…
+                    </p>
+                  ) : perspectives && perspectives.perspectives.length > 0 ? (
+                    <div className="space-y-2.5">
+                      {perspectives.perspectives.map((p) => (
+                        <div key={p.agent} className="flex gap-3">
+                          <AgentGlyph
+                            agentType={p.agent}
+                            size={18}
+                            completed
+                            className="mt-0.5 shrink-0"
+                          />
+                          <div className="min-w-0">
+                            <p className="font-mono text-[9px] uppercase tracking-[0.14em] text-white/35">
+                              {AGENT_META[p.agent]?.label ?? p.agent.replace(/_/g, " ")}
+                            </p>
+                            <p className="mt-0.5 text-[12.5px] leading-relaxed text-white/60">
+                              {p.take}
+                            </p>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-[12px] text-white/30">
+                      Perspectives unavailable for this branch.
+                    </p>
+                  )}
+                </div>
 
                 {/* Compare toggle */}
                 <label className="flex cursor-pointer items-center justify-between rounded-lg border border-white/[0.07] px-3.5 py-2.5">

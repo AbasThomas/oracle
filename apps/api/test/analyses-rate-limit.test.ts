@@ -16,8 +16,23 @@ function makeService() {
     },
   };
   const orchestrator = { isRunning: () => false };
+  // In-memory stand-in for RateLimitStore (same hit() contract, no Redis).
+  const memory = new Map<string, number[]>();
+  const rateLimit = {
+    hit: async (key: string, windowMs: number, max: number) => {
+      const now = Date.now();
+      const window = (memory.get(key) ?? []).filter((t) => now - t < windowMs);
+      if (window.length >= max) {
+        memory.set(key, window);
+        return false;
+      }
+      window.push(now);
+      memory.set(key, window);
+      return true;
+    },
+  };
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  return new AnalysesService(prisma as any, orchestrator as any);
+  return new AnalysesService(prisma as any, orchestrator as any, rateLimit as any);
 }
 
 describe("AnalysesService rate limit", () => {
