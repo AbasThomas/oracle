@@ -276,3 +276,41 @@ export function chatFixture(input: {
     ],
   };
 }
+
+export function interpretFixture(input: { text: string }): unknown {
+  const firstLine = input.text.split("\n")[0].trim();
+  const title =
+    firstLine.length > 3 && firstLine.length <= 96
+      ? firstLine
+      : `${firstLine.slice(0, 88)}${firstLine.length > 88 ? "…" : ""}`;
+  return {
+    title,
+    objective: input.text.slice(0, 600),
+    category: "other",
+    assumptions: [
+      "Budget, timeline and constraints are unspecified",
+      "Success criteria have not been defined",
+    ],
+    clarifyingQuestions: [
+      "What is your budget or time horizon for this decision?",
+      "What would make this decision a clear success or failure?",
+    ],
+  };
+}
+
+export function perspectivesFixture(input: {
+  scenarioName: string;
+  scenarioType: string;
+}): unknown {
+  const takes: Record<string, string> = {
+    STRATEGIST: `"${input.scenarioName}" opens the strongest growth path if early traction holds — the strategic optionality is worth protecting.`,
+    SKEPTIC: `"${input.scenarioName}" assumes favorable conditions; the underlying demand and willingness-to-pay evidence remains thin.`,
+    RED_TEAM: `"${input.scenarioName}" concentrates execution risk — the failure modes identified in the investigation still apply here.`,
+    RESEARCHER: `"${input.scenarioName}" is consistent with the external evidence gathered, though sources are thinner for this branch.`,
+    ADVOCATE: `"${input.scenarioName}" makes the strongest case for proceeding — early learning and positioning advantages compound.`,
+    SIMULATOR: `"${input.scenarioName}" (${input.scenarioType}) projects different measurable outcomes under its stated assumptions — compare totals before committing.`,
+  };
+  return {
+    perspectives: Object.entries(takes).map(([agent, take]) => ({ agent, take })),
+  };
+}

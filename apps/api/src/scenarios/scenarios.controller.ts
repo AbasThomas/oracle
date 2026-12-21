@@ -30,6 +30,11 @@ export class ScenariosController {
     return this.scenarios.children(user.id, id);
   }
 
+  @Post('scenarios/:id/perspectives')
+  perspectives(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string) {
+    return this.scenarios.perspectives(user.id, id);
+  }
+
   @Post('scenarios/:id/branches')
   branch(
     @CurrentUser() user: AuthenticatedUser,

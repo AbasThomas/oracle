@@ -1,14 +1,32 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
-import type { CreateBranchInput } from '@oracle/contracts';
+import {
+  ScenarioPerspectivesSchema,
+  type CreateBranchInput,
+  type ScenarioPerspectives,
+} from '@oracle/contracts';
 import { runSimulation } from '@oracle/simulation-engine';
+import { createAIProvider, perspectivesFixture, type AIProvider } from '@oracle/agent-engine';
 import { SIMULATION_ENGINE_VERSION } from '@oracle/shared';
 import { Prisma } from '../generated/prisma';
 import { PrismaService } from '../prisma/prisma.service';
 import { getOwnedAnalysis } from '../common/analysis-access';
 
+const PERSPECTIVE_AGENTS = [
+  'STRATEGIST',
+  'SKEPTIC',
+  'RED_TEAM',
+  'RESEARCHER',
+  'ADVOCATE',
+  'SIMULATOR',
+] as const;
+
 @Injectable()
 export class ScenariosService {
-  constructor(private readonly prisma: PrismaService) {}
+  private readonly provider: AIProvider;
+
+  constructor(private readonly prisma: PrismaService) {
+    this.provider = createAIProvider();
+  }
 
   async listForAnalysis(userId: string, analysisId: string) {
     await getOwnedAnalysis(this.prisma, userId, analysisId);
@@ -109,6 +127,80 @@ export class ScenariosService {
     }
 
     return scenario;
+  }
+
+  /**
+   * Scenario-specific agent perspectives — one short take per specialist,
+   * generated once and cached inside `outcomes.perspectives`.
+   */
+  async perspectives(userId: string, scenarioId: string): Promise<ScenarioPerspectives> {
+    const scenario = await this.get(userId, scenarioId);
+    const outcomes = (scenario.outcomes ?? {}) as Record<string, unknown>;
+    const cached = outcomes.perspectives as { perspectives?: unknown } | undefined;
+    if (cached && Array.isArray(cached.perspectives) && cached.perspectives.length > 0) {
+      return { perspectives: cached.perspectives as ScenarioPerspectives['perspectives'] };
+    }
+
+    const analysis = await this.prisma.analysis.findUnique({
+      where: { id: scenario.analysisId },
+      include: { decision: { select: { title: true, objective: true } } },
+    });
+    const verdict = await this.prisma.verdict.findUnique({
+      where: { analysisId: scenario.analysisId },
+      select: { summary: true },
+    });
+
+    const assumptions = JSON.stringify(scenario.assumptions ?? {}).slice(0, 1200);
+    const totals = JSON.stringify(outcomes.totals ?? null).slice(0, 600);
+    const risks = JSON.stringify(scenario.risks ?? []).slice(0, 600);
+
+    const prompt = `You are ORACLE's scenario reviewer. Six specialist agents each give ONE short take (1-2 sentences) on how this possible future relates to the decision under investigation. Stay in each agent's voice: Strategist sees paths, Skeptic questions assumptions, Red Team hunts failure modes, Researcher weighs evidence, Advocate builds the strongest case, Simulator speaks in terms of the modeled outcomes. Never invent numbers — reference only the provided totals.
+
+## Decision
+${analysis?.decision.title ?? 'Unknown'} — ${analysis?.decision.objective?.slice(0, 300) ?? ''}
+
+## Verdict context
+${verdict?.summary ?? 'No verdict.'}
+
+## Scenario: ${scenario.name} (${scenario.scenarioType})
+${scenario.description}
+Assumptions: ${assumptions}
+Simulated totals: ${totals}
+Risks: ${risks}
+
+Agents: ${PERSPECTIVE_AGENTS.join(', ')}
+Return JSON: {"perspectives": [{"agent": "AGENT_TYPE", "take": "..."}]} — exactly one entry per agent.`;
+
+    const result = await this.provider.generateStructured(
+      prompt,
+      ScenarioPerspectivesSchema,
+      {
+        model: process.env.MODEL_SPECIALIST,
+        system:
+          'You write concise, distinct agent perspectives on a scenario. Each agent must sound different and stay honest about uncertainty.',
+        temperature: 0.5,
+        maxTokens: 1600,
+        fixture:
+          this.provider.name === 'mock'
+            ? perspectivesFixture({
+                scenarioName: scenario.name,
+                scenarioType: scenario.scenarioType,
+              })
+            : undefined,
+      }
+    );
+
+    const perspectives = result.perspectives.slice(0, 8);
+    await this.prisma.scenario.update({
+      where: { id: scenario.id },
+      data: {
+        outcomes: {
+          ...outcomes,
+          perspectives,
+        } as unknown as Prisma.InputJsonValue,
+      },
+    });
+    return { perspectives };
   }
 
   /** Deterministic comparison of selected scenarios in the same analysis. */

@@ -20,6 +20,11 @@ import { DecisionsService } from './decisions.service';
 export class DecisionsController {
   constructor(private readonly decisions: DecisionsService) {}
 
+  @Post('interpret')
+  interpret(@Body() body: unknown) {
+    return this.decisions.interpret(body);
+  }
+
   @Post()
   create(@CurrentUser() user: AuthenticatedUser, @Body() body: unknown) {
     return this.decisions.create(user.id, CreateDecisionSchema.parse(body));
