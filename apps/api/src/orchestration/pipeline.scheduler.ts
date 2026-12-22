@@ -1,0 +1,78 @@
+import { Injectable, Logger } from '@nestjs/common';
+import { API_PREFIX } from '@oracle/shared';
+
+const QSTASH_PUBLISH_URL = 'https://qstash.upstash.io/v2/publish';
+
+export type PipelineMode = 'qstash' | 'inline';
+
+/**
+ * Drives the staged analysis pipeline.
+ *
+ * - `qstash` mode (QSTASH_TOKEN set): each pipeline continuation is delivered
+ *   as an HTTP callback to /internal/pipeline/advance, so every invocation
+ *   stays well under serverless duration limits.
+ * - `inline` mode (no token): the caller runs the whole pipeline in-process —
+ *   used for local dev and traditional long-running hosts (Docker, VPS).
+ */
+@Injectable()
+export class PipelineScheduler {
+  private readonly logger = new Logger(PipelineScheduler.name);
+
+  get mode(): PipelineMode {
+    return process.env.QSTASH_TOKEN ? 'qstash' : 'inline';
+  }
+
+  private get apiBaseUrl(): string {
+    return (process.env.API_PUBLIC_URL ?? 'http://localhost:8080').replace(/\/$/, '');
+  }
+
+  private get internalToken(): string | undefined {
+    return process.env.INTERNAL_STEP_TOKEN;
+  }
+
+  private advanceUrl(): string {
+    return `${this.apiBaseUrl}${API_PREFIX}/internal/pipeline/advance`;
+  }
+
+  /**
+   * Kick off the pipeline. In qstash mode this enqueues the first advance
+   * callback; in inline mode the caller must run the pipeline itself.
+   */
+  async kickoff(analysisId: string): Promise<PipelineMode> {
+    if (this.mode === 'inline') return 'inline';
+    await this.publish(analysisId);
+    return 'qstash';
+  }
+
+  /** Schedule the next pipeline invocation (qstash mode only). */
+  async scheduleNext(analysisId: string): Promise<void> {
+    if (this.mode === 'inline') return;
+    await this.publish(analysisId);
+  }
+
+  private async publish(analysisId: string): Promise<void> {
+    const token = process.env.QSTASH_TOKEN;
+    if (!token) return;
+    if (!this.internalToken) {
+      this.logger.error('INTERNAL_STEP_TOKEN is not set — pipeline callbacks will be rejected');
+      return;
+    }
+    const destination = this.advanceUrl();
+    const res = await fetch(`${QSTASH_PUBLISH_URL}/${encodeURIComponent(destination)}`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        // QStash forwards Upstash-Forward-* headers to the destination, keeping
+        // the internal token out of URLs and access logs.
+        'Upstash-Forward-X-Internal-Token': this.internalToken ?? '',
+        'Upstash-Deduplication-Id': `pipeline:${analysisId}:${Date.now()}`,
+      },
+      body: JSON.stringify({ analysisId }),
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`QStash publish failed (${res.status}): ${text.slice(0, 300)}`);
+    }
+  }
+}

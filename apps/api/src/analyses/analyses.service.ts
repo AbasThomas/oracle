@@ -9,6 +9,7 @@ import type { CreateAnalysisInput } from '@oracle/contracts';
 import { TERMINAL_ANALYSIS_STATUSES } from '@oracle/shared';
 import { PrismaService } from '../prisma/prisma.service';
 import { OrchestratorService } from '../orchestration/orchestrator.service';
+import { PipelineScheduler } from '../orchestration/pipeline.scheduler';
 import { RateLimitStore } from '../common/rate-limit.store';
 
 const MAX_ANALYSES_PER_WINDOW = 5;
@@ -19,6 +20,7 @@ export class AnalysesService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly orchestrator: OrchestratorService,
+    private readonly scheduler: PipelineScheduler,
     private readonly rateLimit: RateLimitStore
   ) {}
 
@@ -102,9 +104,20 @@ export class AnalysesService {
       throw new ConflictException('Analysis is already running');
     }
 
-    // Orchestration runs in the background; the analysis continues even if
-    // the client disconnects. State is recoverable via GET /analyses/:id and SSE.
-    void this.orchestrator.runAnalysis(id);
+    // Arm the pipeline cursor and dispatch the first step. The conditional
+    // update makes the PENDING→PLANNING transition atomic so concurrent start
+    // calls can't spawn duplicate pipeline chains.
+    const claimed = await this.prisma.analysis.updateMany({
+      where: { id, status: 'PENDING', pipelineCursor: null },
+      data: { pipelineCursor: 'planning', status: 'PLANNING' },
+    });
+    if (claimed.count === 0) {
+      throw new ConflictException('Analysis is already running');
+    }
+    const mode = await this.scheduler.kickoff(id);
+    if (mode === 'inline') {
+      void this.orchestrator.runAnalysis(id);
+    }
     return analysis;
   }
 

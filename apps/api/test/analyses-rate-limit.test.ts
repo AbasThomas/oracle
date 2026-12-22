@@ -15,7 +15,8 @@ function makeService() {
       }),
     },
   };
-  const orchestrator = { isRunning: () => false };
+  const orchestrator = { isRunning: () => false, runAnalysis: () => {} };
+  const scheduler = { kickoff: async () => "inline" as const };
   // In-memory stand-in for RateLimitStore (same hit() contract, no Redis).
   const memory = new Map<string, number[]>();
   const rateLimit = {
@@ -32,7 +33,12 @@ function makeService() {
     },
   };
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  return new AnalysesService(prisma as any, orchestrator as any, rateLimit as any);
+  return new AnalysesService(
+    prisma as any,
+    orchestrator as any,
+    scheduler as any,
+    rateLimit as any
+  );
 }
 
 describe("AnalysesService rate limit", () => {

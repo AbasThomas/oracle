@@ -31,8 +31,10 @@ import { Prisma } from '../generated/prisma';
 
 const PROMPT_VERSION = 'agent-prompts@1.0.0';
 const MAX_AGENT_ATTEMPTS = 2;
-const DEBATE_ROUNDS = 2;
 const DEBATE_CONCURRENCY = 3;
+// Max wall-time one serverless invocation spends stepping before yielding to
+// the next scheduled invocation. Keeps every step well under platform limits.
+const DEFAULT_STEP_BUDGET_MS = Number(process.env.PIPELINE_STEP_BUDGET_MS) || 100_000;
 
 const CATEGORY_MAP: Record<string, 'OPPORTUNITY' | 'RISK' | 'ASSUMPTION' | 'WEAKNESS' | 'RECOMMENDATION'> = {
   opportunity: 'OPPORTUNITY',
@@ -79,18 +81,176 @@ export class OrchestratorService {
     return this.running.has(analysisId);
   }
 
-  /** Fire-and-forget entry point. Never throws to the caller. */
+  /** Fire-and-forget entry point (legacy/in-process mode). Never throws. */
   async runAnalysis(analysisId: string): Promise<void> {
     if (this.running.has(analysisId)) return;
     this.running.add(analysisId);
     try {
-      await this.execute(analysisId);
+      // Ensure a cursor exists — resumes mid-pipeline if one was persisted.
+      await this.prisma.analysis.updateMany({
+        where: { id: analysisId, pipelineCursor: null },
+        data: { pipelineCursor: 'planning' },
+      });
+      await this.advancePipeline(analysisId, Number.POSITIVE_INFINITY);
     } catch (error) {
       this.logger.error(`Analysis ${analysisId} orchestration failed`, error);
       await this.markFailed(analysisId, error);
     } finally {
       this.running.delete(analysisId);
     }
+  }
+
+  /**
+   * Serverless entry point: runs as many pipeline steps as fit inside
+   * `budgetMs`, then returns. The caller schedules the next invocation when
+   * `done` is false. Each step is idempotent-ish — the cursor only advances
+   * after a step completes, so a retried invocation re-runs at most one step.
+   */
+  async advanceOnce(analysisId: string, budgetMs = DEFAULT_STEP_BUDGET_MS): Promise<{ done: boolean }> {
+    const deadline = Date.now() + budgetMs;
+    while (Date.now() < deadline) {
+      const more = await this.runNextStep(analysisId);
+      if (!more) return { done: true };
+      if (await this.isCancelled(analysisId)) {
+        await this.skipRemaining(analysisId);
+        return { done: true };
+      }
+    }
+    return { done: false };
+  }
+
+  /** Runs steps until the pipeline finishes or `budgetMs` elapses. */
+  private async advancePipeline(analysisId: string, budgetMs: number): Promise<void> {
+    const deadline = Date.now() + budgetMs;
+    while (Date.now() < deadline) {
+      const more = await this.runNextStep(analysisId);
+      if (!more) return;
+      if (await this.isCancelled(analysisId)) {
+        await this.skipRemaining(analysisId);
+        return;
+      }
+    }
+  }
+
+  private async setCursor(analysisId: string, cursor: string) {
+    await this.prisma.analysis.update({
+      where: { id: analysisId },
+      data: { pipelineCursor: cursor },
+    });
+  }
+
+  /**
+   * Executes exactly one pipeline step and advances the cursor.
+   * Returns true while steps remain, false when the pipeline is finished.
+   */
+  private async runNextStep(analysisId: string): Promise<boolean> {
+    const analysis = await this.prisma.analysis.findUnique({
+      where: { id: analysisId },
+      include: { decision: true },
+    });
+    if (!analysis || analysis.status === 'CANCELLED') {
+      if (analysis) await this.skipRemaining(analysisId);
+      return false;
+    }
+    if (TERMINAL_ANALYSIS_STATUSES.includes(analysis.status)) return false;
+
+    const decision = toDecisionContext(analysis.decision);
+    const cursor = analysis.pipelineCursor ?? 'planning';
+
+    if (cursor === 'planning') {
+      await this.setStage(analysisId, 'PLANNING', 'planning', 2);
+      await this.prisma.analysis.update({
+        where: { id: analysisId },
+        data: { startedAt: new Date() },
+      });
+      this.emit(analysisId, 'analysis.started', { decisionId: analysis.decisionId });
+      await this.setCursor(analysisId, `agent:${SPECIALIST_AGENTS[0]}`);
+      return true;
+    }
+
+    if (cursor.startsWith('agent:')) {
+      const agentType = cursor.slice(6) as AgentType;
+      const idx = SPECIALIST_AGENTS.indexOf(agentType as never);
+      if (idx === -1) {
+        this.logger.warn(`Analysis ${analysisId}: unknown agent step "${cursor}" — moving on`);
+        await this.setCursor(analysisId, 'debate:1');
+        return true;
+      }
+      if (idx === 0) {
+        await this.setStage(analysisId, 'RUNNING', 'agents', 5);
+      }
+      const existing = await this.prisma.agentExecution.findFirst({
+        where: { analysisId, agentType },
+        select: { id: true, status: true },
+      });
+      // Retry safety: if the execution already completed but the cursor never
+      // advanced (crash between persist and setCursor), don't re-run the agent —
+      // fall through to the normal cursor transition below.
+      if (existing?.status !== 'COMPLETED') {
+        await this.runAgent(analysisId, agentType, existing?.id ?? null, decision);
+      }
+      const nextIdx = idx + 1;
+      if (nextIdx >= SPECIALIST_AGENTS.length) {
+        await this.prisma.analysis.update({ where: { id: analysisId }, data: { progress: 55 } });
+        await this.setCursor(analysisId, 'debate:1');
+      } else {
+        await this.prisma.analysis.update({
+          where: { id: analysisId },
+          data: { progress: 5 + (idx + 1) * 10 },
+        });
+        await this.setCursor(analysisId, `agent:${SPECIALIST_AGENTS[nextIdx]}`);
+      }
+      return true;
+    }
+
+    if (cursor === 'debate:1') {
+      const findings = await this.loadFindingsForDebate(analysisId);
+      if (findings.length === 0) {
+        this.logger.log(`Analysis ${analysisId}: no findings to debate, skipping debate`);
+        await this.setCursor(analysisId, 'judge');
+        return true;
+      }
+      await this.setStage(analysisId, 'DEBATING', 'debate', 60);
+      this.emit(analysisId, 'debate.started', { findings: findings.length });
+      await this.runDebateChallenges(analysisId, decision, findings);
+      await this.setCursor(analysisId, 'debate:2');
+      return true;
+    }
+
+    if (cursor === 'debate:2') {
+      const findings = await this.loadFindingsForDebate(analysisId);
+      await this.runDebateResponses(analysisId, decision, findings);
+      await this.resolveDebate(analysisId);
+      const messageCount = await this.prisma.debateMessage.count({ where: { analysisId } });
+      this.emit(analysisId, 'debate.completed', { messages: messageCount });
+      await this.prisma.analysis.update({ where: { id: analysisId }, data: { progress: 72 } });
+      await this.setCursor(analysisId, 'judge');
+      return true;
+    }
+
+    if (cursor === 'judge') {
+      await this.runJudge(analysisId, decision);
+      await this.setCursor(analysisId, 'scenarios');
+      return true;
+    }
+
+    if (cursor === 'scenarios') {
+      await this.runScenarios(analysisId, decision);
+      await this.setCursor(analysisId, 'done');
+      return true;
+    }
+
+    if (cursor === 'done') {
+      await this.prisma.analysis.update({
+        where: { id: analysisId },
+        data: { status: 'COMPLETED', currentStage: 'complete', progress: 100, completedAt: new Date() },
+      });
+      this.emit(analysisId, 'analysis.completed', {});
+      return false;
+    }
+
+    this.logger.warn(`Analysis ${analysisId}: unknown pipeline cursor "${cursor}" — finishing`);
+    return false;
   }
 
   private emit(analysisId: string, type: AnalysisEventType, data: Record<string, unknown> = {}) {
@@ -115,71 +275,6 @@ export class OrchestratorService {
       where: { analysisId, status: { in: ['PENDING', 'RUNNING'] } },
       data: { status: 'SKIPPED', completedAt: new Date() },
     });
-  }
-
-  private async execute(analysisId: string): Promise<void> {
-    const analysis = await this.prisma.analysis.findUnique({
-      where: { id: analysisId },
-      include: { decision: true },
-    });
-    if (!analysis || analysis.status === 'CANCELLED') return;
-
-    const decision = toDecisionContext(analysis.decision);
-
-    // Stage 1: planning
-    await this.setStage(analysisId, 'PLANNING', 'planning', 2);
-    this.emit(analysisId, 'analysis.started', { decisionId: analysis.decisionId });
-
-    // Stage 2: specialist agents
-    await this.runSpecialistAgents(analysisId, decision);
-    if (await this.isCancelled(analysisId)) {
-      await this.skipRemaining(analysisId);
-      return;
-    }
-
-    // Stage 3-4: debate
-    await this.runDebate(analysisId, decision);
-    if (await this.isCancelled(analysisId)) {
-      await this.skipRemaining(analysisId);
-      return;
-    }
-
-    // Stage 5: judge verdict
-    await this.runJudge(analysisId, decision);
-    if (await this.isCancelled(analysisId)) {
-      await this.skipRemaining(analysisId);
-      return;
-    }
-
-    // Stage 6-8: scenarios + deterministic simulation
-    await this.runScenarios(analysisId, decision);
-    if (await this.isCancelled(analysisId)) {
-      await this.skipRemaining(analysisId);
-      return;
-    }
-
-    await this.prisma.analysis.update({
-      where: { id: analysisId },
-      data: { status: 'COMPLETED', currentStage: 'complete', progress: 100, completedAt: new Date() },
-    });
-    this.emit(analysisId, 'analysis.completed', {});
-  }
-
-  // ------------------------------------------------------------------
-  // Stage 2: independent specialist investigation
-  // ------------------------------------------------------------------
-
-  private async runSpecialistAgents(analysisId: string, decision: DecisionContext): Promise<void> {
-    await this.setStage(analysisId, 'RUNNING', 'agents', 5);
-
-    const executions = await this.prisma.agentExecution.findMany({ where: { analysisId } });
-    const byType = new Map(executions.map((e) => [e.agentType, e.id]));
-
-    const tasks = SPECIALIST_AGENTS.map((agentType) =>
-      this.runAgent(analysisId, agentType, byType.get(agentType) ?? null, decision)
-    );
-    await Promise.all(tasks);
-    await this.prisma.analysis.update({ where: { id: analysisId }, data: { progress: 55 } });
   }
 
   private async runAgent(
@@ -333,98 +428,86 @@ export class OrchestratorService {
   // Stages 3-4: structured debate (challenge round + response round)
   // ------------------------------------------------------------------
 
-  private async runDebate(analysisId: string, decision: DecisionContext): Promise<void> {
-    const findings = await this.loadFindingsForDebate(analysisId);
-    if (findings.length === 0) {
-      this.logger.log(`Analysis ${analysisId}: no findings to debate, skipping debate stage`);
-      return;
-    }
-
-    await this.setStage(analysisId, 'DEBATING', 'debate', 60);
-    this.emit(analysisId, 'debate.started', { findings: findings.length });
-
+  /** Debate round 1: challenger agents probe the findings of producer agents. */
+  private async runDebateChallenges(
+    analysisId: string,
+    decision: DecisionContext,
+    findings: DebateFindingRef[]
+  ): Promise<void> {
     const ctx: DebateContext = { analysisId, decision, findings };
-
-    for (let round = 1; round <= DEBATE_ROUNDS; round++) {
-      if (await this.isCancelled(analysisId)) return;
-
-      if (round === 1) {
-        // Challenger agents probe the findings of producer agents.
-        // Turns run with bounded concurrency — each is an independent LLM call.
-        const turns: {
-          challenger: AgentType;
-          target: AgentType;
-          selected: DebateFindingRef[];
-        }[] = [];
-        for (const challenger of CHALLENGERS) {
-          for (const target of DEBATE_TARGETS) {
-            const targetFindings = findings.filter((f) => f.agent === agentName(target));
-            if (targetFindings.length === 0) continue;
-            turns.push({ challenger, target, selected: pickChallengeTargets(targetFindings) });
-          }
-        }
-        await mapWithConcurrency(turns, DEBATE_CONCURRENCY, async (t) => {
-          if (await this.isCancelled(analysisId)) return;
-          await this.generateDebateTurn(
-            analysisId,
-            ctx,
-            t.challenger,
-            t.target,
-            t.selected,
-            1,
-            'challenge'
-          );
-        });
-      } else {
-        // Round 2: authors respond to the challenges they received.
-        const round1 = await this.prisma.debateMessage.findMany({
-          where: { analysisId, round: 1 },
-          orderBy: { createdAt: 'asc' },
-        });
-        const byTarget = new Map<string, typeof round1>();
-        for (const m of round1) {
-          if (!m.targetAgent) continue;
-          const list = byTarget.get(m.targetAgent) ?? [];
-          list.push(m);
-          byTarget.set(m.targetAgent, list);
-        }
-        const responses: {
-          authorType: AgentType;
-          challenges: { authorAgent: string; content: string; referencedFindingId: string }[];
-        }[] = [];
-        for (const [targetName, msgs] of byTarget) {
-          const authorType = DEBATE_TARGETS.find((t) => agentName(t) === targetName);
-          if (!authorType) continue;
-          responses.push({
-            authorType,
-            challenges: msgs.map((c) => ({
-              authorAgent: c.authorAgent,
-              content: c.content,
-              referencedFindingId: (c.referencedFindings as string[] | null)?.[0] ?? '',
-            })),
-          });
-        }
-        await mapWithConcurrency(responses, DEBATE_CONCURRENCY, async (r) => {
-          if (await this.isCancelled(analysisId)) return;
-          await this.generateDebateTurn(
-            analysisId,
-            ctx,
-            r.authorType,
-            null,
-            [],
-            2,
-            'response',
-            r.challenges
-          );
-        });
+    const turns: {
+      challenger: AgentType;
+      target: AgentType;
+      selected: DebateFindingRef[];
+    }[] = [];
+    for (const challenger of CHALLENGERS) {
+      for (const target of DEBATE_TARGETS) {
+        const targetFindings = findings.filter((f) => f.agent === agentName(target));
+        if (targetFindings.length === 0) continue;
+        turns.push({ challenger, target, selected: pickChallengeTargets(targetFindings) });
       }
     }
+    await mapWithConcurrency(turns, DEBATE_CONCURRENCY, async (t) => {
+      if (await this.isCancelled(analysisId)) return;
+      await this.generateDebateTurn(
+        analysisId,
+        ctx,
+        t.challenger,
+        t.target,
+        t.selected,
+        1,
+        'challenge'
+      );
+    });
+  }
 
-    await this.resolveDebate(analysisId);
-
-    const messageCount = await this.prisma.debateMessage.count({ where: { analysisId } });
-    this.emit(analysisId, 'debate.completed', { messages: messageCount });
-    await this.prisma.analysis.update({ where: { id: analysisId }, data: { progress: 72 } });
+  /** Debate round 2: authors respond to the challenges they received. */
+  private async runDebateResponses(
+    analysisId: string,
+    decision: DecisionContext,
+    findings: DebateFindingRef[]
+  ): Promise<void> {
+    const ctx: DebateContext = { analysisId, decision, findings };
+    const round1 = await this.prisma.debateMessage.findMany({
+      where: { analysisId, round: 1 },
+      orderBy: { createdAt: 'asc' },
+    });
+    const byTarget = new Map<string, typeof round1>();
+    for (const m of round1) {
+      if (!m.targetAgent) continue;
+      const list = byTarget.get(m.targetAgent) ?? [];
+      list.push(m);
+      byTarget.set(m.targetAgent, list);
+    }
+    const responses: {
+      authorType: AgentType;
+      challenges: { authorAgent: string; content: string; referencedFindingId: string }[];
+    }[] = [];
+    for (const [targetName, msgs] of byTarget) {
+      const authorType = DEBATE_TARGETS.find((t) => agentName(t) === targetName);
+      if (!authorType) continue;
+      responses.push({
+        authorType,
+        challenges: msgs.map((c) => ({
+          authorAgent: c.authorAgent,
+          content: c.content,
+          referencedFindingId: (c.referencedFindings as string[] | null)?.[0] ?? '',
+        })),
+      });
+    }
+    await mapWithConcurrency(responses, DEBATE_CONCURRENCY, async (r) => {
+      if (await this.isCancelled(analysisId)) return;
+      await this.generateDebateTurn(
+        analysisId,
+        ctx,
+        r.authorType,
+        null,
+        [],
+        2,
+        'response',
+        r.challenges
+      );
+    });
   }
 
   /**

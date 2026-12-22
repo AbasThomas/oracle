@@ -72,8 +72,9 @@ model Analysis {
   userId       String
   status       AnalysisStatus @default(PENDING)
   configuration Json?
-  currentStage String?
-  progress     Int            @default(0)
+  currentStage   String?
+  progress       Int            @default(0)
+  pipelineCursor String?
   startedAt    DateTime?
   completedAt  DateTime?
   createdAt    DateTime       @default(now())
@@ -88,6 +89,7 @@ model Analysis {
   verdict         Verdict?
   scenarios       Scenario[]
   report          Report?
+  events          AnalysisEvent[]
 
   @@index([userId])
   @@index([decisionId])
@@ -291,4 +293,17 @@ model Report {
   generatedAt DateTime @default(now())
 
   analysis Analysis @relation(fields: [analysisId], references: [id], onDelete: Cascade)
+}
+
+model AnalysisEvent {
+  id         String   @id @default(cuid())
+  analysisId String
+  seq        BigInt   @unique @default(autoincrement())
+  type       String
+  data       Json
+  createdAt  DateTime @default(now())
+
+  analysis Analysis @relation(fields: [analysisId], references: [id], onDelete: Cascade)
+
+  @@index([analysisId, seq])
 }
