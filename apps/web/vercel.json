@@ -1,0 +1,6 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "buildCommand": "cd ../.. && pnpm exec turbo run build --filter=@oracle/web",
+  "installCommand": "cd ../.. && pnpm install",
+  "outputDirectory": ".next"
+}
