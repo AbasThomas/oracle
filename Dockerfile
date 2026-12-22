@@ -1,5 +1,6 @@
 # ---- Build stage: install workspace deps and compile packages + API ----
 FROM node:22-slim AS build
+RUN apt-get update -y && apt-get install -y openssl && rm -rf /var/lib/apt/lists/*
 RUN corepack enable && corepack prepare pnpm@9.15.4 --activate
 WORKDIR /app
 
@@ -18,10 +19,11 @@ COPY packages ./packages
 COPY apps/api ./apps/api
 
 RUN pnpm --filter @oracle/api prisma:generate \
- && pnpm exec turbo run build --filter=@oracle/api
+ && pnpm -r --filter "@oracle/api..." run build
 
 # ---- Runtime stage: production deps + built output only ----
 FROM node:22-slim AS runner
+RUN apt-get update -y && apt-get install -y openssl && rm -rf /var/lib/apt/lists/*
 RUN corepack enable && corepack prepare pnpm@9.15.4 --activate
 WORKDIR /app
 ENV NODE_ENV=production
