@@ -19,19 +19,19 @@ COPY packages ./packages
 COPY apps/api ./apps/api
 
 RUN pnpm --filter @oracle/api prisma:generate \
- && pnpm -r --filter "@oracle/api..." run build \
- && pnpm --filter @oracle/api deploy --prod /prod/api
+ && pnpm -r --filter "@oracle/api..." run build
 
-# ---- Runtime stage: self-contained production bundle ----
-# `pnpm deploy` produces /prod/api with apps/api + prod-only node_modules and
-# the workspace packages (@oracle/*) injected with their built dist output —
-# no reliance on workspace symlinks at runtime.
+# ---- Runtime stage ----
+# Copy the whole built workspace: node_modules (workspace links + prod deps),
+# compiled dist output, and the generated Prisma client all resolve exactly
+# as they did at build time. Image is larger than a pruned bundle but has no
+# path/link fragility.
 FROM node:22-slim AS runner
 RUN apt-get update -y && apt-get install -y openssl && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 ENV NODE_ENV=production
 
-COPY --from=build /prod/api /app
+COPY --from=build /app /app
 
 EXPOSE 8080
-CMD ["node", "dist/main.js"]
+CMD ["node", "apps/api/dist/main.js"]
