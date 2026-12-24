@@ -33,5 +33,11 @@ ENV NODE_ENV=production
 
 COPY --from=build /app /app
 
+# Some platforms ignore the image CMD and launch a conventional entry
+# (node index.js / node server.js / npm start). Provide shims so those all
+# resolve to the real Nest entrypoint.
+RUN printf 'require("./apps/api/dist/main.js");\n' > index.js \
+ && printf 'require("./apps/api/dist/main.js");\n' > server.js
+
 EXPOSE 8080
 CMD ["node", "apps/api/dist/main.js"]

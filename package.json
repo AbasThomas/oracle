@@ -4,6 +4,7 @@
   "version": "0.1.0",
   "packageManager": "pnpm@9.15.4",
   "scripts": {
+    "start": "node apps/api/dist/main.js",
     "dev": "turbo dev",
     "build": "turbo build",
     "lint": "turbo lint",
