@@ -3,7 +3,7 @@
   "buildCommand": "cd ../.. && pnpm --filter @oracle/api prisma:generate && pnpm -r --filter \"@oracle/api...\" run build",
   "installCommand": "cd ../.. && pnpm install",
   "functions": {
-    "api/[[...slug]].ts": {
+    "api/[...slug].ts": {
       "maxDuration": 300
     }
   }
