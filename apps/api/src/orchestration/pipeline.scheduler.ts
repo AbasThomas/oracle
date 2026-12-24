@@ -58,7 +58,9 @@ export class PipelineScheduler {
       return;
     }
     const destination = this.advanceUrl();
-    const res = await fetch(`${QSTASH_PUBLISH_URL}/${encodeURIComponent(destination)}`, {
+    // Typed minimally: serverless build environments resolve the global
+    // `Response` type differently, so don't rely on its members.
+    const res = (await fetch(`${QSTASH_PUBLISH_URL}/${encodeURIComponent(destination)}`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
@@ -69,7 +71,7 @@ export class PipelineScheduler {
         'Upstash-Deduplication-Id': `pipeline:${analysisId}:${Date.now()}`,
       },
       body: JSON.stringify({ analysisId }),
-    });
+    })) as { ok: boolean; status: number; text(): Promise<string> };
     if (!res.ok) {
       const text = await res.text().catch(() => '');
       throw new Error(`QStash publish failed (${res.status}): ${text.slice(0, 300)}`);
