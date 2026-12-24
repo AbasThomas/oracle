@@ -114,7 +114,15 @@ export class AnalysesService {
     if (claimed.count === 0) {
       throw new ConflictException('Analysis is already running');
     }
-    const mode = await this.scheduler.kickoff(id);
+    // If the scheduler can't be reached (bad token, wrong region, network),
+    // fall back to running the pipeline in-process rather than leaving the
+    // analysis stuck in PLANNING forever.
+    let mode: Awaited<ReturnType<PipelineScheduler['kickoff']>>;
+    try {
+      mode = await this.scheduler.kickoff(id);
+    } catch {
+      mode = 'inline';
+    }
     if (mode === 'inline') {
       void this.orchestrator.runAnalysis(id);
     }

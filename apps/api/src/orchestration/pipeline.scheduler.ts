@@ -1,7 +1,9 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { API_PREFIX } from '@oracle/shared';
 
-const QSTASH_PUBLISH_URL = 'https://qstash.upstash.io/v2/publish';
+// QStash endpoints are regional — the token only works against the region it
+// was created in. QSTASH_URL overrides the default global endpoint.
+const DEFAULT_QSTASH_URL = 'https://qstash.upstash.io';
 
 export type PipelineMode = 'qstash' | 'inline';
 
@@ -24,6 +26,10 @@ export class PipelineScheduler {
 
   private get apiBaseUrl(): string {
     return (process.env.API_PUBLIC_URL ?? 'http://localhost:8080').replace(/\/$/, '');
+  }
+
+  private get qstashBaseUrl(): string {
+    return (process.env.QSTASH_URL ?? DEFAULT_QSTASH_URL).replace(/\/$/, '');
   }
 
   private get internalToken(): string | undefined {
@@ -60,7 +66,7 @@ export class PipelineScheduler {
     const destination = this.advanceUrl();
     // Typed minimally: serverless build environments resolve the global
     // `Response` type differently, so don't rely on its members.
-    const res = (await fetch(`${QSTASH_PUBLISH_URL}/${encodeURIComponent(destination)}`, {
+    const res = (await fetch(`${this.qstashBaseUrl}/v2/publish/${encodeURIComponent(destination)}`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,

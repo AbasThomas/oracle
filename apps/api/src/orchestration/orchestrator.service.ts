@@ -31,7 +31,9 @@ import { Prisma } from '../generated/prisma';
 
 const PROMPT_VERSION = 'agent-prompts@1.0.0';
 const MAX_AGENT_ATTEMPTS = 2;
-const DEBATE_CONCURRENCY = 3;
+// Groq free/on-demand tier caps gpt-oss-20b at ~8k TPM; 3 concurrent turns
+// (~2.5k tokens each) exceed it. 2 stays under the limit.
+const DEBATE_CONCURRENCY = 2;
 // Max wall-time one serverless invocation spends stepping before yielding to
 // the next scheduled invocation. Keeps every step well under platform limits.
 const DEFAULT_STEP_BUDGET_MS = Number(process.env.PIPELINE_STEP_BUDGET_MS) || 100_000;

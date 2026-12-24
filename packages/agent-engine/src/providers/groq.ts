@@ -172,6 +172,12 @@ export class GroqProvider implements AIProvider {
         ? Number(retryAfterHeader) * 1000 || undefined
         : undefined;
       const message = `Groq API error ${res.status}: ${body.slice(0, 300)}`;
+      // Groq's json_object mode returns 400 json_validate_failed when the model
+      // emits unparseable JSON. That's a generation failure, not a client error
+      // — retry it like a transient error so the model gets another shot.
+      if (res.status === 400 && /json_validate_failed|validate JSON/i.test(body)) {
+        throw new TransientGroqError(message, 1_000);
+      }
       if (isTransientStatus(res.status)) {
         throw new TransientGroqError(message, retryAfterMs);
       }
