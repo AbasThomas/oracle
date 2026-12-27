@@ -2,42 +2,40 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useState, type InputHTMLAttributes, type ReactNode, type Ref } from "react";
+import { useEffect, useState, type FocusEvent, type InputHTMLAttributes, type ReactNode, type Ref } from "react";
 import { useForm, type Resolver } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
-import { Loader2 } from "lucide-react";
 import { LoginSchema, RegisterSchema, type RegisterInput } from "@oracle/contracts";
 import { ApiError } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { pageAfterSignIn, PENDING_DECISION_KEY } from "@/lib/pending-decision";
 import { useAuthShell } from "./auth-shell";
-import styles from "./entry-screen.module.css";
+import styles from "./auth.module.css";
 
 const COPY = {
   login: {
-    title: "Welcome back.",
-    intro: "Sign in to pick up your investigations.",
+    title: "Sign in",
     submit: "Sign in",
-    busy: "Signing in",
-    other: { text: "New to ORACLE?", link: "Create an account", href: "/register" },
+    busy: "Signing you in",
+    other: { text: "New here?", link: "Create an account", href: "/register" },
   },
   register: {
-    title: "Create your account.",
-    intro: "Six specialists are ready for your first decision.",
+    title: "Create your account",
     submit: "Create account",
     busy: "Creating your account",
     other: { text: "Already have an account?", link: "Sign in", href: "/login" },
   },
 } as const;
 
-const textLink = "link text-foreground";
+const MIN_PASSWORD = 8;
+type FieldName = "name" | "email" | "password";
 
 export function AuthForm({ mode }: { mode: "login" | "register" }) {
   const copy = COPY[mode];
   const joining = mode === "register";
   const router = useRouter();
   const { user, login, register: createAccount } = useAuth();
-  const { email, setEmail, setBusy } = useAuthShell();
+  const { email, setEmail, report } = useAuthShell();
   const [showPassword, setShowPassword] = useState(false);
   const [pending, setPending] = useState<string | null>(null);
   // Swapping between sign in and sign up keeps the page to return to.
@@ -48,11 +46,30 @@ export function AuthForm({ mode }: { mode: "login" | "register" }) {
     handleSubmit,
     setError,
     setFocus,
+    watch,
     formState: { errors, isSubmitting },
   } = useForm<RegisterInput>({
     resolver: zodResolver(joining ? RegisterSchema : LoginSchema) as unknown as Resolver<RegisterInput>,
     defaultValues: { name: "", email, password: "" },
   });
+
+  // ── What the agents get to know ──
+  const [field, setField] = useState<FieldName | null>(null);
+  const values = watch();
+  const nameSoFar = values.name?.trim() ?? "";
+  const length = values.password?.length ?? 0;
+  const done = [nameSoFar !== "", /^\S+@\S+\.\S+$/.test(values.email ?? ""), length >= MIN_PASSWORD].filter(Boolean).length;
+  const typed = field ? (values[field]?.length ?? 0) : 0;
+  useEffect(() => {
+    // Only the length of a password is ever passed on.
+    report({ field, typed, done, showing: showPassword, name: joining ? nameSoFar.split(/\s+/)[0].slice(0, 18) : "" });
+  }, [report, field, typed, done, showPassword, joining, nameSoFar]);
+  useEffect(() => () => report({ field: null, status: "idle", showing: false }), [report]);
+  const track = (e: FocusEvent, leaving = false) => {
+    const target = leaving ? e.relatedTarget : e.target;
+    const box = target instanceof Element ? target.closest<HTMLElement>("[data-field]") : null;
+    setField((box?.dataset.field as FieldName | undefined) ?? null);
+  };
 
   useEffect(() => {
     setPending(sessionStorage.getItem(PENDING_DECISION_KEY));
@@ -61,16 +78,18 @@ export function AuthForm({ mode }: { mode: "login" | "register" }) {
 
   // Covers both a successful submit and arriving here already signed in.
   useEffect(() => {
-    if (user) router.replace(pageAfterSignIn(window.location.search));
-  }, [user, router]);
+    if (!user) return;
+    report({ status: "in" });
+    router.replace(pageAfterSignIn(window.location.search));
+  }, [user, router, report]);
 
   const onSubmit = async (data: RegisterInput) => {
-    setBusy(true);
+    report({ status: "busy" });
     try {
       if (joining) await createAccount(data.name, data.email, data.password);
       else await login(data.email, data.password);
     } catch (e) {
-      setBusy(false);
+      report({ status: "wrong" });
       const status = e instanceof ApiError ? e.status : 0;
       if (joining && status === 409) {
         setError("email", { type: "taken" });
@@ -87,22 +106,21 @@ export function AuthForm({ mode }: { mode: "login" | "register" }) {
   };
 
   const working = isSubmitting || !!user;
+  const missing = MIN_PASSWORD - length;
+  const passwordHint = length === 0 ? `At least ${MIN_PASSWORD} characters.` : missing > 0 ? `${missing} more ${missing === 1 ? "character" : "characters"}.` : "Long enough.";
 
   return (
-    <div className="mx-auto w-full max-w-[480px] lg:mx-0">
-      <h1 className={`${styles.question} text-[clamp(1.9rem,min(8vw,6.4svh),2.9rem)]`}>
-        {copy.title}
-      </h1>
-      {pending ? (
-        <p className="mt-4 text-base leading-relaxed text-secondary">
+    <div className={styles.form}>
+      <h1>{copy.title}</h1>
+      {pending && (
+        <p className={styles.saved}>
           Your decision is saved. {joining ? "Create an account" : "Sign in"} to start on it:
-          <span className="mt-1 line-clamp-2 text-white">{pending}</span>
+          <span>{pending}</span>
         </p>
-      ) : (
-        <p className="mt-4 text-base leading-relaxed text-secondary lg:text-lg">{copy.intro}</p>
       )}
 
-      <form onSubmit={handleSubmit(onSubmit)} noValidate className="mt-8 space-y-6 lg:mt-10">
+      <form onSubmit={handleSubmit(onSubmit, () => report({ status: "idle" }))} noValidate onInput={() => report({ status: "idle" })} onFocus={track} onBlur={(e) => track(e, true)}>
+        <div className={styles.fields}>
         {joining && (
           <Field
             id="name"
@@ -126,7 +144,7 @@ export function AuthForm({ mode }: { mode: "login" | "register" }) {
             (errors.email.type === "taken" ? (
               <>
                 This email already has an account.{" "}
-                <Link href={`/login${search}`} className={textLink}>
+                <Link href={`/login${search}`} className={styles.link}>
                   Sign in instead
                 </Link>
               </>
@@ -144,14 +162,14 @@ export function AuthForm({ mode }: { mode: "login" | "register" }) {
           autoCapitalize="none"
           spellCheck={false}
           maxLength={joining ? 128 : undefined}
-          hint={joining ? "At least 8 characters." : undefined}
-          error={errors.password && (joining ? "Use at least 8 characters." : "Enter your password.")}
+          hint={joining ? passwordHint : undefined}
+          error={errors.password && !(joining && length >= MIN_PASSWORD) && (joining ? passwordHint : "Enter your password.")}
           action={
             <button
               type="button"
               onClick={() => setShowPassword((v) => !v)}
               aria-label={showPassword ? "Hide password" : "Show password"}
-              className="absolute bottom-0 right-0 h-12 pl-4 text-[15px] text-secondary transition-colors hover:text-foreground"
+              className={styles.show}
             >
               {showPassword ? "Hide" : "Show"}
             </button>
@@ -159,24 +177,19 @@ export function AuthForm({ mode }: { mode: "login" | "register" }) {
           {...register("password")}
         />
 
-        <div className="pt-2">
-          <p role="alert" className={errors.root ? "mb-5 text-base leading-snug text-white" : ""}>
-            {errors.root?.message}
-          </p>
-          <button
-            type="submit"
-            disabled={working}
-            className="btn btn-primary w-full disabled:cursor-progress"
-          >
-            {working && <Loader2 className="h-4 w-4 animate-spin" />}
-            {working ? copy.busy : copy.submit}
-          </button>
         </div>
+
+        <p role="alert" className={errors.root ? styles.problem : undefined}>
+          {errors.root?.message}
+        </p>
+        <button type="submit" disabled={working} className={styles.submit}>
+          {working ? copy.busy : copy.submit}
+        </button>
       </form>
 
-      <p className="mt-7 text-base text-secondary">
+      <p className={styles.other}>
         {copy.other.text}{" "}
-        <Link href={`${copy.other.href}${search}`} className={textLink}>
+        <Link href={`${copy.other.href}${search}`} className={styles.link}>
           {copy.other.link}
         </Link>
       </p>
@@ -202,23 +215,21 @@ function Field({
 }) {
   const note = error || hint;
   return (
-    <div>
-      <label htmlFor={id} className="block text-[15px] text-secondary">
-        {label}
-      </label>
-      <div className="relative">
+    <div className={styles.field} data-field={id} data-error={error ? "" : undefined}>
+      <label htmlFor={id}>{label}</label>
+      <div className={styles.box}>
         <input
           ref={ref}
           id={id}
           aria-invalid={!!error}
           aria-describedby={note ? `${id}-note` : undefined}
-          className={`${styles.input} h-12 w-full text-lg ${action ? "pr-16" : ""}`}
+          style={action ? { paddingRight: 64 } : undefined}
           {...input}
         />
         {action}
       </div>
       {note && (
-        <p id={`${id}-note`} className={`mt-2 text-[15px] leading-snug ${error ? "text-white" : "text-secondary"}`}>
+        <p id={`${id}-note`} className={styles.note}>
           {note}
         </p>
       )}

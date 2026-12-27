@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ORACLE: The future isn't one</title>
+<style>
+@font-face { font-family: Hanken; src: url(assets/fonts/hanken-grotesk-latin-wght-normal.woff2) format("woff2"); font-weight: 100 900; }
+html, body { margin: 0; background: #080808; overflow: hidden; }
+#stage { position: relative; width: 1920px; height: 1080px; background: #080808; }
+#film { display: block; width: 1920px; height: 1080px; }
+#play { position: fixed; inset: 0; margin: auto; width: 88px; height: 88px; border: 0; border-radius: 50%; background: #f5f5f5; font: 500 18px Hanken, sans-serif; cursor: pointer; }
+</style>
+</head>
+<body>
+<div id="stage" data-composition-id="oracle" data-start="0" data-width="1920" data-height="1080" data-duration="92" data-fps="30">
+  <canvas id="film" width="1920" height="1080"></canvas>
+  <audio id="mix" src="audio/mix.wav" data-start="0" data-duration="92" data-track-index="1" data-volume="1" preload="auto"></audio>
+</div>
+<script src="src/voice-data.js"></script>
+<script src="src/lib.js"></script>
+<script src="src/orb.js"></script>
+<script src="src/world.js"></script>
+<script src="src/film.js"></script>
+<script src="src/main.js"></script>
+</body>
+</html>

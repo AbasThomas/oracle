@@ -1,0 +1,9 @@
+{
+  "name": "oracle-launch-film",
+  "private": true,
+  "scripts": {
+    "render": "hyperframes render . --fps 30 --crf 18 --output ORACLE_Launch_Film.mp4",
+    "preview": "hyperframes preview"
+  },
+  "devDependencies": { "hyperframes": "0.10.78" }
+}

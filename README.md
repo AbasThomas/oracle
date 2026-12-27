@@ -1,125 +1,140 @@
 # ORACLE
 
-Multi-agent decision intelligence. Submit a decision; a team of specialized AI agents
-investigates it, debates findings, and simulates alternative futures you can branch and compare.
+**Put a decision on trial before you make it.**
 
-## Stack
+Ask one AI about a big decision and you get one confident answer. ORACLE gives the decision to seven agents instead. Five investigate it, two of them attack what the others found, a Judge rules on what survives, and a Simulator maps the futures it could lead to. Then you change the assumptions and see what happens.
 
-- **Web** — Next.js 15 (App Router), React 19, Tailwind CSS, TanStack Query, React Hook Form + Zod, React Flow
-- **API** — NestJS, Prisma, PostgreSQL, JWT auth (httpOnly cookies), SSE event stream
-- **Packages** — `@oracle/contracts` (shared Zod schemas/types), `@oracle/shared` (constants/errors),
-  `@oracle/agent-engine` (AI providers, prompts, specialist agents, Judge, Simulator, debate),
-  `@oracle/simulation-engine` (deterministic business simulation)
-- **Infra** — Docker Compose (PostgreSQL 16, Redis 7), pnpm workspaces + Turborepo
+[![Watch the 92-second film](docs/images/film.jpg)](submission-film/ORACLE_Launch_Film.mp4)
 
-## Pipeline
+**[Try it live](https://web-nu-sepia-16.vercel.app)** · **[Watch the film](submission-film/ORACLE_Launch_Film.mp4)** · **[Run it yourself](#run-it-yourself)** (no API keys needed)
 
-`POST /analyses/:id/start` runs the full investigation in the background:
+> The live backend runs on a free host that sleeps when idle, so the first request can take a minute. Each account can start five investigations an hour.
 
-1. **Planning** — analysis row moves to `PLANNING`.
-2. **Specialists** — Strategist, Skeptic, Red Team, Advocate and Researcher run in parallel;
-   each produces Zod-validated structured findings persisted as `Finding`/`Evidence` rows.
-3. **Debate** — Skeptic challenges findings (round 1); challenged agents defend (round 2).
-   Messages persist as `DebateMessage`.
-4. **Judge** — synthesizes findings + debate into a `Verdict` (summary, assessment,
-   strengths/weaknesses/risks/opportunities, recommendations, confidence).
-5. **Simulator** — generates OPTIMISTIC / BASELINE / ADVERSE `Scenario`s; each runs through the
-   deterministic simulation engine and persists a `SimulationRun`.
+## How it works
 
-Progress is streamed over SSE (`GET /analyses/:id/events`) with a snapshot-on-connect for
-recovery, and polled via `GET /analyses/:id`. Cancellation is honored between stages.
+### 1. Investigate
+Five specialists each study the decision from one angle and file findings: opportunities, risks, weaknesses and assumptions.
 
-## Quick start
+![Seven agents around a decision, each with its findings](docs/images/investigate.jpg)
+
+### 2. Debate
+The Skeptic and Red Team challenge those findings. The specialist answers. The challenger then says whether that settled it, so ORACLE knows which disputes survived.
+
+![The agents seated around a table, with the transcript beside them](docs/images/debate.jpg)
+
+### 3. Verdict
+The Judge weighs the findings, the arguments and the evidence, and picks one of five rulings: *proceed*, *proceed with conditions*, *reconsider*, *do not proceed* or *insufficient evidence*. Its reasons link back to the findings and arguments behind them.
+
+![The Judge's ruling: proceed with conditions](docs/images/verdict.jpg)
+
+### 4. Futures
+The decision branches into optimistic, baseline and adverse futures. Change a number, such as starting customers from 200 to 120, and a new branch shows what moved and why.
+
+![A new future branching from the baseline after an assumption changed](docs/images/futures.jpg)
+
+*Screens show the built-in example data.*
+
+## Meet the agents
+
+| Agent | Job |
+|---|---|
+| **Strategist** | Finds the opportunities and possible paths |
+| **Skeptic** | Challenges the assumptions |
+| **Red Team** | Looks for how it fails |
+| **Researcher** | Gathers outside evidence and says when there is none |
+| **Advocate** | Builds the strongest case for it |
+| **Judge** | Weighs everything and gives the verdict |
+| **Simulator** | Sets up the futures to explore |
+
+ORACLE itself hosts: it briefs the specialists, runs the debate and answers your questions afterwards.
+
+## How ORACLE uses AI
+
+- **Language models.** Every agent is a separate model call with its own role and instructions. A router works through Google Gemini, FreeAI, Groq and Hugging Face in order, using whichever have keys. If one hits a limit or goes down, the next takes over.
+- **Structured output.** Agents must reply in a fixed format, checked with Zod. A reply that doesn't fit is retried or rejected, so broken output never reaches the screen.
+- **Evidence.** With a Tavily key, the Researcher searches the web and is told to cite only what it found. With no sources, it marks its claims as unverified.
+- **Voices.** Agents speak with Kokoro, an open text-to-speech model that runs in your browser.
+
+## What makes it different
+
+- **Disagreement is built in.** Two agents exist to attack the others, and unresolved disputes are passed to the Judge as unresolved.
+- **The AI doesn't do the maths.** Models propose the assumptions. A deterministic engine calculates revenue, costs, profit and break-even, so the same inputs always give the same result.
+- **It explains the change.** When you branch a future, ORACLE reruns the simulation one input at a time to show how much each change mattered.
+- **It can say "I don't know".** *Insufficient evidence* is a real verdict, and decisions without usable numbers get written scenarios instead of invented figures.
+- **It survives interruptions.** Every step is saved, so an investigation picks up where it stopped after a crash, a restart or a refresh.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  U[You] --> W[Web app<br/>Next.js]
+  W -- REST --> A[API<br/>NestJS]
+  A -- live progress --> W
+  A --> P[(PostgreSQL)]
+  A --> O[Orchestrator]
+  O --> S[5 specialists] --> D[Debate] --> J[Judge] --> F[Simulator]
+  S & D & J & F --> R[Model router]
+  R --> G[Gemini / FreeAI / Groq / Hugging Face]
+  S --> T[Tavily search]
+  F --> E[Simulation engine]
+```
+
+| Part | Built with |
+|---|---|
+| `apps/web` | Next.js 15, React 19, Tailwind CSS, TanStack Query, React Flow |
+| `apps/api` | NestJS, Prisma, PostgreSQL, server-sent events, cookie-based sign-in |
+| `packages/agent-engine` | Agents, prompts, debate, verdict and the model router |
+| `packages/simulation-engine` | The deterministic business simulation |
+| `packages/contracts`, `packages/shared` | Types and schemas shared by the web app and API |
+
+## Run it yourself
+
+You need Node.js 20 or newer, pnpm 9 and Docker.
 
 ```bash
-# 1. Install
+git clone https://github.com/AbasThomas/oracle.git
+cd oracle
 pnpm install
+cp .env.example .env
 
-# 2. Environment
-cp .env.example .env   # then edit secrets
-
-# 3. Database (requires Docker)
 docker compose up -d
-pnpm --filter @oracle/api prisma:migrate   # applies prisma/migrations
+pnpm exec prisma migrate deploy
+pnpm exec prisma generate
 
-# 4. Run
-pnpm dev    # web → http://localhost:3000, api → http://localhost:8080
+pnpm dev
 ```
 
-Notes:
+Open <http://localhost:3000>, create an account and enter a decision.
 
-- `DATABASE_URL` can point at any Postgres — the docker-compose instance publishes on host
-  port **5433**, but a local install on 5432 works too (`pnpm --filter @oracle/api prisma:deploy`
-  applies migrations to whatever `DATABASE_URL` resolves to).
-- The API port defaults to **8080**; the web app proxies `/api/v1/*` to it via
-  `apps/web/.env.local` (`API_URL`).
-- Auth uses httpOnly JWT cookies — no tokens in localStorage.
+**No keys? It still works.** Without an AI key, ORACLE uses built-in example answers, so you can go through the whole journey offline. The answers are the same style for every decision.
 
-## AI providers
+**For real answers**, add at least one key to `.env` and restart:
 
-The pipeline runs fully offline on the deterministic **mock provider** when no key is
-configured — fixtures produce realistic structured output for every agent, so the whole
-flow (agents → debate → verdict → scenarios → simulation → report) can be demoed and tested
-without credentials.
+| Variable | Gives you |
+|---|---|
+| `GOOGLE_API_KEY` | Google Gemini, tried first |
+| `GROQ_API_KEY` | Groq |
+| `HF_API_KEY` | Hugging Face |
+| `TAVILY_API_KEY` | Web evidence for the Researcher |
 
-To use real models, set in `.env`:
-
-```bash
-GROQ_API_KEY=...          # Groq OpenAI-compatible endpoint
-AI_PROVIDER=groq          # or leave empty — auto-detects the key
-MODEL_SPECIALIST=...      # default openai/gpt-oss-20b
-MODEL_JUDGE=...           # default openai/gpt-oss-120b
-MODEL_SIMULATOR=...
-
-SEARCH_PROVIDER=tavily    # optional external evidence for the Researcher
-TAVILY_API_KEY=...
-```
-
-If `AI_PROVIDER=groq` is set but `GROQ_API_KEY` is empty, the engine logs a warning and falls
-back to the mock provider.
-
-## Structure
-
-```
-apps/web        Next.js frontend (landing, auth, dashboard, decisions, analysis workspace,
-                verdict / debate / scenario explorer / report pages)
-apps/api        NestJS backend (auth, users, decisions, analyses, orchestration,
-                agents, findings, debate, verdicts, scenarios, events/SSE, reports)
-packages/contracts        Zod schemas + shared types used by both apps
-packages/shared           Constants (agent types, statuses, cookie names), errors, utils
-packages/agent-engine     AIProvider abstraction (Groq/mock), prompts, 5 specialist agents,
-                          JudgeAgent, SimulatorAgent, debate schemas, fixtures
-packages/simulation-engine Deterministic business simulation (revenue/churn/profit, break-even)
-prisma/          schema.prisma + migrations (source of truth for the DB)
-docker-compose.yml  postgres + redis
-```
-
-## API
-
-Base path `/api/v1`. Auth endpoints: `POST /auth/register`, `POST /auth/login`,
-`POST /auth/refresh`, `POST /auth/logout`, `GET /auth/me`.
-Decisions and analyses CRUD under `/decisions` and `/analyses`
-(`POST /analyses/:id/start`, `POST /analyses/:id/cancel`; creation is rate-limited per user).
-Read models: `/analyses/:id/agents|findings|evidence|debate|verdict|scenarios|report`,
-`POST /scenarios/:id/branches`, `POST /analyses/:id/compare`, SSE at `GET /analyses/:id/events`.
+Every other setting is explained in [`.env.example`](.env.example).
 
 ## Tests
 
 ```bash
-pnpm -r test        # tsx --test suites (agent-engine, simulation-engine, api)
-pnpm -r typecheck   # TypeScript across all packages
+pnpm -r --filter "./packages/*" build
+pnpm -r test
+pnpm -r typecheck
 ```
 
-API tests use mocked Prisma clients — no database required. Groq provider retries transient
-failures (429/5xx/timeouts) with exponential backoff; tune via `GROQ_TIMEOUT_MS` and
-`GROQ_HTTP_RETRIES`. `JWT_SECRET` must be a strong value (>=16 chars) when `NODE_ENV=production`;
-the API refuses to boot otherwise.
+57 tests cover the agents, debate, verdict, simulation, branching, resuming and accounts. None need a database or an API key.
 
-## Roadmap
+## Limits today
 
-- **Phase 1** — monorepo, DB, auth, decision creation, analysis lifecycle shell, SSE transport.
-- **Phase 2** — agent engine: provider abstraction, structured outputs, orchestrator, specialists.
-- **Phase 3** — debate engine + Judge verdict.
-- **Phase 4** — simulation engine, scenario generation, branching UI (React Flow), comparison.
-- **Phase 5** — reports, retries/cancellation hardening, tests.
-- Next — real-provider tuning, richer simulation models, deployment.
+- The simulation models subscription-style businesses. Other decisions get written scenarios without calculated numbers.
+- Verdicts are only as good as what you tell ORACLE and the evidence it finds. They are a way to think a decision through, not professional advice.
+- There is no password reset yet.
+
+## Credits
+
+[orb-ui](https://www.npmjs.com/package/orb-ui) for the orbs, [Kokoro](https://www.npmjs.com/package/kokoro-js) for the voices, [React Flow](https://reactflow.dev) for the futures map and Hanken Grotesk for the type.

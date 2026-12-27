@@ -193,9 +193,19 @@ export default function AnalysisPage() {
   }, [landed]);
 
   const title = analysis ? displayDecisionTitle(analysis.decision.title) : null;
-  // The router can put the page's default title back whenever the address changes.
+  // Next streams its default title in after ours, on a refresh into the body, and
+  // rewrites it while hydrating. So hold on to the element itself.
   useEffect(() => {
-    if (title && !document.title.startsWith(title)) document.title = `${title} | ORACLE`;
+    if (!title) return;
+    const name = () => {
+      if (!document.title.startsWith(title)) document.title = `${title} | ORACLE`;
+    };
+    name();
+    const element = document.querySelector("title");
+    if (!element) return;
+    const observer = new MutationObserver(name);
+    observer.observe(element, { childList: true, subtree: true, characterData: true });
+    return () => observer.disconnect();
   });
 
   // Stage completion & access control (backed by persisted backend state)
