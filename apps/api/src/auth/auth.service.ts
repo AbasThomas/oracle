@@ -1,14 +1,32 @@
 import { createHash, randomBytes } from 'crypto';
-import { ConflictException, Injectable, UnauthorizedException } from '@nestjs/common';
+import {
+  ConflictException,
+  ForbiddenException,
+  HttpException,
+  HttpStatus,
+  Injectable,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import * as bcrypt from 'bcryptjs';
 import { PrismaService } from '../prisma/prisma.service';
-import { LoginSchema, RegisterSchema, type AuthUser } from '@oracle/contracts';
+import {
+  ChangePasswordSchema,
+  DeleteAccountSchema,
+  LoginSchema,
+  RegisterSchema,
+  UpdateProfileSchema,
+  type AuthUser,
+} from '@oracle/contracts';
+import { RateLimitStore } from '../common/rate-limit.store';
 import { AUTH_COOKIE_ACCESS, AUTH_COOKIE_REFRESH } from '@oracle/shared';
 import type { Response } from 'express';
 
 const ACCESS_TTL = process.env.JWT_EXPIRES_IN ?? '15m';
 const REFRESH_TTL_DAYS = 30;
+// Enough for someone mistyping, far too few for guessing passwords.
+const PASSWORD_TRIES = 10;
+const PASSWORD_WINDOW_MS = 15 * 60 * 1000;
 
 interface AccessPayload {
   sub: string;
@@ -24,17 +42,18 @@ interface RefreshPayload extends AccessPayload {
 export class AuthService {
   constructor(
     private readonly prisma: PrismaService,
-    private readonly jwt: JwtService
+    private readonly jwt: JwtService,
+    private readonly rateLimit: RateLimitStore
   ) {}
 
   async register(body: unknown, res: Response): Promise<AuthUser> {
     const input = RegisterSchema.parse(body);
-    const existing = await this.prisma.user.findUnique({ where: { email: input.email } });
+    const existing = await this.findByEmail(input.email);
     if (existing) throw new ConflictException('Email already registered');
 
     const passwordHash = await bcrypt.hash(input.password, 10);
     const user = await this.prisma.user.create({
-      data: { email: input.email, name: input.name, passwordHash },
+      data: { email: input.email.toLowerCase(), name: input.name, passwordHash },
     });
     await this.issueTokens(user.id, res);
     return this.toAuthUser(user);
@@ -42,7 +61,8 @@ export class AuthService {
 
   async login(body: unknown, res: Response): Promise<AuthUser> {
     const input = LoginSchema.parse(body);
-    const user = await this.prisma.user.findUnique({ where: { email: input.email } });
+    await this.limitPasswordTries(`login:${input.email.toLowerCase()}`);
+    const user = await this.findByEmail(input.email);
     if (!user || !(await bcrypt.compare(input.password, user.passwordHash))) {
       throw new UnauthorizedException('Invalid email or password');
     }
@@ -71,7 +91,9 @@ export class AuthService {
     if (!user) throw new UnauthorizedException('User not found');
 
     // Rotate refresh token
-    await this.prisma.refreshToken.delete({ where: { id: stored.id } });
+    // Two tabs can refresh at the same moment: only the one that removes the token gets a new pair.
+    const { count } = await this.prisma.refreshToken.deleteMany({ where: { id: stored.id } });
+    if (count === 0) throw new UnauthorizedException('Refresh token already used');
     await this.issueTokens(user.id, res);
     return this.toAuthUser(user);
   }
@@ -89,6 +111,53 @@ export class AuthService {
     const user = await this.prisma.user.findUnique({ where: { id: userId } });
     if (!user) throw new UnauthorizedException('User not found');
     return this.toAuthUser(user);
+  }
+
+  async updateProfile(userId: string, body: unknown): Promise<AuthUser> {
+    const { name } = UpdateProfileSchema.parse(body);
+    return this.toAuthUser(await this.prisma.user.update({ where: { id: userId }, data: { name } }));
+  }
+
+  /** Signs every other device out, and keeps this one signed in. */
+  async changePassword(userId: string, body: unknown, res: Response): Promise<AuthUser> {
+    const input = ChangePasswordSchema.parse(body);
+    const user = await this.confirmPassword(userId, input.currentPassword);
+    const passwordHash = await bcrypt.hash(input.newPassword, 10);
+    await this.prisma.$transaction([
+      this.prisma.user.update({ where: { id: userId }, data: { passwordHash } }),
+      this.prisma.refreshToken.deleteMany({ where: { userId } }),
+    ]);
+    await this.issueTokens(userId, res);
+    return this.toAuthUser(user);
+  }
+
+  /** Removes the person and, through the database relations, every decision and investigation of theirs. */
+  async deleteAccount(userId: string, body: unknown, res: Response): Promise<void> {
+    const input = DeleteAccountSchema.parse(body);
+    await this.confirmPassword(userId, input.password);
+    await this.prisma.user.delete({ where: { id: userId } });
+    this.clearAuthCookies(res);
+  }
+
+  // 403 rather than 401: the session is fine, so the website must not sign them out.
+  private async confirmPassword(userId: string, password: string) {
+    await this.limitPasswordTries(`confirm:${userId}`);
+    const user = await this.prisma.user.findUnique({ where: { id: userId } });
+    if (!user) throw new UnauthorizedException('User not found');
+    if (!(await bcrypt.compare(password, user.passwordHash))) {
+      throw new ForbiddenException('That password is not right');
+    }
+    return user;
+  }
+
+  private async limitPasswordTries(key: string): Promise<void> {
+    if (await this.rateLimit.hit(`password:${key}`, PASSWORD_WINDOW_MS, PASSWORD_TRIES)) return;
+    throw new HttpException('Too many attempts. Please try again later.', HttpStatus.TOO_MANY_REQUESTS);
+  }
+
+  /** Ada@x.com and ada@x.com are the same person. */
+  private findByEmail(email: string) {
+    return this.prisma.user.findFirst({ where: { email: { equals: email, mode: 'insensitive' } } });
   }
 
   async verifyAccessToken(token: string): Promise<AccessPayload> {

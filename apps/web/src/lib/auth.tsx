@@ -6,10 +6,15 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import type { AuthUser } from "@oracle/contracts";
-import { api } from "./api";
+import { api, ApiError } from "./api";
+import { whenBack } from "./connection";
+
+export type { AuthUser };
 
 interface AuthContextValue {
   user: AuthUser | null;
@@ -18,6 +23,8 @@ interface AuthContextValue {
   register: (name: string, email: string, password: string) => Promise<void>;
   logout: () => Promise<void>;
   refresh: () => Promise<void>;
+  /** For pages that change the account themselves. */
+  setUser: (user: AuthUser | null) => void;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -26,15 +33,28 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [loading, setLoading] = useState(true);
 
+  // Nothing one account loaded may be shown to the next.
+  const client = useQueryClient();
+  const lastUser = useRef<string | null>(null);
+  useEffect(() => {
+    if (!user) return;
+    if (lastUser.current && lastUser.current !== user.id) client.clear();
+    lastUser.current = user.id;
+  }, [user, client]);
+
   const loadMe = useCallback(async () => {
     try {
       const me = await api.get<AuthUser>("/auth/me");
       setUser(me);
-    } catch {
+    } catch (e) {
+      // No answer is not the same as "signed out": wait, then ask again.
+      if (e instanceof ApiError && e.unreachable) {
+        whenBack(() => void loadMe());
+        return;
+      }
       setUser(null);
-    } finally {
-      setLoading(false);
     }
+    setLoading(false);
   }, []);
 
   useEffect(() => {
@@ -81,13 +101,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     try {
       const me = await api.post<AuthUser>("/auth/refresh", {});
       setUser(me);
-    } catch {
-      setUser(null);
+    } catch (e) {
+      if (!(e instanceof ApiError && e.unreachable)) setUser(null);
     }
   }, []);
 
   const value = useMemo(
-    () => ({ user, loading, login, register, logout, refresh }),
+    () => ({ user, loading, login, register, logout, refresh, setUser }),
     [user, loading, login, register, logout, refresh]
   );
 

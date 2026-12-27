@@ -5,8 +5,9 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import type { CreateAnalysisInput } from '@oracle/contracts';
+import type { AnalysisListQuery, CreateAnalysisInput } from '@oracle/contracts';
 import { TERMINAL_ANALYSIS_STATUSES } from '@oracle/shared';
+import type { Prisma } from '../generated/prisma';
 import { PrismaService } from '../prisma/prisma.service';
 import { OrchestratorService } from '../orchestration/orchestrator.service';
 import { PipelineScheduler } from '../orchestration/pipeline.scheduler';
@@ -14,6 +15,12 @@ import { RateLimitStore } from '../common/rate-limit.store';
 
 const MAX_ANALYSES_PER_WINDOW = 5;
 const RATE_WINDOW_MS = 60 * 60 * 1000;
+
+const STATES = {
+  active: { notIn: ['COMPLETED', 'FAILED', 'CANCELLED'] },
+  ready: { equals: 'COMPLETED' },
+  stopped: { in: ['FAILED', 'CANCELLED'] },
+} satisfies Record<string, Prisma.EnumAnalysisStatusFilter>;
 
 @Injectable()
 export class AnalysesService {
@@ -60,15 +67,12 @@ export class AnalysesService {
     return analysis;
   }
 
-  async list(
-    userId: string,
-    query: { page?: string; pageSize?: string; status?: string }
-  ) {
-    const page = Math.max(1, Number(query.page ?? 1) || 1);
-    const pageSize = Math.min(100, Math.max(1, Number(query.pageSize ?? 20) || 20));
-    const where = {
+  async list(userId: string, query: AnalysisListQuery) {
+    const { page, pageSize } = query;
+    const where: Prisma.AnalysisWhereInput = {
       userId,
-      ...(query.status ? { status: query.status as never } : {}),
+      ...(query.status ? { status: query.status } : query.state ? { status: STATES[query.state] } : {}),
+      ...(query.search ? { decision: { title: { contains: query.search, mode: 'insensitive' } } } : {}),
     };
     const [items, total] = await Promise.all([
       this.prisma.analysis.findMany({
@@ -76,7 +80,10 @@ export class AnalysesService {
         orderBy: { createdAt: 'desc' },
         skip: (page - 1) * pageSize,
         take: pageSize,
-        include: { decision: { select: { id: true, title: true } } },
+        include: {
+          decision: { select: { id: true, title: true } },
+          _count: { select: { scenarios: true } },
+        },
       }),
       this.prisma.analysis.count({ where }),
     ]);
@@ -114,19 +121,37 @@ export class AnalysesService {
     if (claimed.count === 0) {
       throw new ConflictException('Analysis is already running');
     }
-    // If the scheduler can't be reached (bad token, wrong region, network),
-    // fall back to running the pipeline in-process rather than leaving the
-    // analysis stuck in PLANNING forever.
-    let mode: Awaited<ReturnType<PipelineScheduler['kickoff']>>;
-    try {
-      mode = await this.scheduler.kickoff(id);
-    } catch {
-      mode = 'inline';
-    }
-    if (mode === 'inline') {
-      void this.orchestrator.runAnalysis(id);
-    }
+    await this.dispatch(id);
     return analysis;
+  }
+
+  /**
+   * If the scheduler can't be reached (bad token, wrong region, network), runs the
+   * pipeline in-process rather than leaving the analysis stuck forever.
+   */
+  private async dispatch(id: string): Promise<void> {
+    const mode = await this.scheduler.kickoff(id).catch(() => 'inline' as const);
+    if (mode === 'inline') void this.orchestrator.runAnalysis(id);
+  }
+
+  /**
+   * Carries on from the last finished step: after a failure, after someone stopped
+   * it, or when the server went away part-way. Finished work is never repeated.
+   */
+  async resume(userId: string, id: string) {
+    const analysis = await this.get(userId, id);
+    if (analysis.status === 'PENDING' && !analysis.pipelineCursor) return this.start(userId, id);
+    if (await this.orchestrator.prepareResume(id)) await this.dispatch(id);
+    return this.get(userId, id);
+  }
+
+  /** Deletes the investigation, and the decision with it once nothing else uses it. */
+  async remove(userId: string, id: string) {
+    const analysis = await this.get(userId, id);
+    const others = await this.prisma.analysis.count({ where: { decisionId: analysis.decisionId, id: { not: id } } });
+    if (others === 0) await this.prisma.decision.delete({ where: { id: analysis.decisionId } });
+    else await this.prisma.analysis.delete({ where: { id } });
+    return { success: true };
   }
 
   async cancel(userId: string, id: string) {

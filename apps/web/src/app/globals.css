@@ -10,7 +10,7 @@
     --oracle-surface-hover: #1c1c1c;
     --oracle-fg: #f5f5f5;
     --oracle-fg-secondary: #a1a1a1;
-    --oracle-fg-muted: #666666;
+    --oracle-fg-muted: #707070;
     --oracle-border: #262626;
     --oracle-border-strong: #383838;
     --oracle-white: #ffffff;
@@ -25,7 +25,6 @@
   body {
     background-color: var(--oracle-bg);
     color: var(--oracle-fg);
-    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     overflow-x: hidden;
@@ -37,21 +36,120 @@
   color: #ffffff;
 }
 
-/* Restrained architectural hairlines & metadata */
-.oracle-meta {
-  font-family: var(--font-geist-mono), ui-monospace, monospace;
-  font-size: 10px;
-  line-height: 1.2;
-  letter-spacing: 0.18em;
-  text-transform: uppercase;
-  color: #666666;
+/* ── Shared controls ──
+   Heights: 48px for the main action, 44px for everything else you press. */
+@layer components {
+  .btn {
+    @apply inline-flex min-h-[48px] items-center justify-center gap-2.5 whitespace-nowrap rounded-full border border-transparent px-6 text-base font-medium transition-colors duration-150 disabled:cursor-not-allowed;
+  }
+  .btn-sm {
+    @apply min-h-[44px] px-5 text-[15px];
+  }
+  .btn-primary {
+    @apply bg-white text-black hover:bg-white/85 disabled:bg-white/20 disabled:text-white/60;
+  }
+  .btn-secondary {
+    @apply border-white/30 text-foreground hover:border-white hover:bg-white hover:text-black disabled:border-white/15 disabled:text-white/50 disabled:hover:bg-transparent;
+  }
+  .wordmark {
+    @apply inline-flex min-h-[44px] shrink-0 items-center text-[17px] font-medium tracking-[0.14em];
+  }
+  .page-title {
+    @apply text-[clamp(40px,5vw,64px)] font-light leading-none tracking-[-0.045em];
+  }
+  .link {
+    @apply underline decoration-white/35 underline-offset-4 transition-colors hover:decoration-white;
+  }
+  /* One underlined field, everywhere something is typed. */
+  .field-line {
+    @apply h-12 w-full min-w-0 rounded-none border-0 border-b border-white/40 bg-transparent text-lg text-foreground outline-none transition-colors placeholder:text-white/50 hover:border-white/60 focus:border-white;
+  }
 }
 
-.oracle-hairline-grid {
-  background-image:
-    linear-gradient(to right, rgba(255, 255, 255, 0.025) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(255, 255, 255, 0.025) 1px, transparent 1px);
-  background-size: 72px 72px;
+:where(a, button, select, summary, [tabindex="0"]):focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 3px;
+}
+
+/* ── Dialogs ── */
+.modal {
+  max-width: none;
+  max-height: none;
+  color: var(--oracle-fg);
+  background: var(--oracle-bg-2);
+  border: 1px solid var(--oracle-border-strong);
+  opacity: 0;
+  transition:
+    opacity 180ms ease,
+    transform 260ms cubic-bezier(0.22, 1, 0.36, 1),
+    overlay 260ms allow-discrete,
+    display 260ms allow-discrete;
+}
+.modal[open] {
+  opacity: 1;
+  transform: none;
+}
+.modal::backdrop {
+  background: rgba(0, 0, 0, 0.7);
+  opacity: 0;
+  transition:
+    opacity 220ms ease,
+    overlay 220ms allow-discrete,
+    display 220ms allow-discrete;
+}
+.modal[open]::backdrop {
+  opacity: 1;
+}
+.modal-center {
+  margin: auto;
+  width: min(480px, calc(100vw - 40px));
+  border-radius: 24px;
+  padding: 32px;
+  transform: translateY(12px);
+}
+.modal-side {
+  margin: 0 0 0 auto;
+  width: min(460px, 100vw);
+  height: 100dvh;
+  border-width: 0 0 0 1px;
+  padding: 0;
+  transform: translateX(40px);
+}
+@starting-style {
+  .modal[open],
+  .modal[open]::backdrop {
+    opacity: 0;
+  }
+  .modal-center[open] {
+    transform: translateY(12px);
+  }
+  .modal-side[open] {
+    transform: translateX(40px);
+  }
+}
+html:has(dialog[open]) {
+  overflow: hidden;
+}
+
+/* Loading rows keep the shape of what is coming. */
+.ghost {
+  border-radius: 6px;
+  background: var(--oracle-surface-hover);
+  animation: ghost 1.6s ease-in-out infinite alternate;
+}
+@keyframes ghost {
+  to {
+    opacity: 0.45;
+  }
+}
+.notice {
+  animation: notice 320ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+@keyframes notice {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+  }
 }
 
 /* Slim monochrome scrollbars */
@@ -74,98 +172,8 @@
   background: #383838;
 }
 
-/* React Flow monochrome overrides */
-.react-flow__controls {
-  box-shadow: none !important;
-  border: 1px solid #262626 !important;
-  border-radius: 6px !important;
-  overflow: hidden;
-  background: #101010 !important;
-}
-.react-flow__controls-button {
-  background: #101010 !important;
-  border-bottom: 1px solid #262626 !important;
-  color: #a1a1a1 !important;
-  fill: #a1a1a1 !important;
-  width: 28px !important;
-  height: 28px !important;
-  transition: background-color 150ms ease, color 150ms ease;
-}
-.react-flow__controls-button:hover {
-  background: #1c1c1c !important;
-  color: #ffffff !important;
-  fill: #ffffff !important;
-}
-.react-flow__controls-button:last-child {
-  border-bottom: none !important;
-}
 .react-flow__edge-textbg {
   fill: #080808 !important;
-}
-
-/* Subtle horizontal scan line used in the submission transition */
-@keyframes oracle-scan {
-  0% {
-    transform: translateY(-10vh);
-    opacity: 0;
-  }
-  15% {
-    opacity: 0.7;
-  }
-  85% {
-    opacity: 0.7;
-  }
-  100% {
-    transform: translateY(110vh);
-    opacity: 0;
-  }
-}
-
-.animate-oracle-scan {
-  animation: oracle-scan 0.9s cubic-bezier(0.22, 1, 0.36, 1) forwards;
-}
-
-@keyframes oracle-edge-flow {
-  from {
-    stroke-dashoffset: 32;
-  }
-  to {
-    stroke-dashoffset: 0;
-  }
-}
-
-.animate-oracle-edge-flow {
-  animation: oracle-edge-flow 1.4s linear infinite;
-}
-
-@keyframes oracle-shimmer {
-  0% {
-    transform: translateX(-100%);
-  }
-  100% {
-    transform: translateX(200%);
-  }
-}
-
-.animate-oracle-shimmer {
-  animation: oracle-shimmer 2.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
-}
-
-@keyframes oracle-orbit-slow {
-  from {
-    transform: rotate(0deg);
-  }
-  to {
-    transform: rotate(360deg);
-  }
-}
-
-.animate-oracle-orbit {
-  animation: oracle-orbit-slow 90s linear infinite;
-}
-
-.animate-oracle-orbit-reverse {
-  animation: oracle-orbit-slow 130s linear infinite reverse;
 }
 
 @media (prefers-reduced-motion: reduce) {

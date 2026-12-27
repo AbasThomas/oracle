@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import type { AnalysisEvent } from "@oracle/contracts";
+import type { AnalysisEvent, ChatProposal } from "@oracle/contracts";
 
 // ---- API shapes (mirror backend responses) ----
 
@@ -14,6 +14,7 @@ export interface AgentExecution {
   attempt: number;
   startedAt: string | null;
   completedAt: string | null;
+  output?: { summary?: string; spoken_summary?: string; verdict?: VerdictDetail } | null;
 }
 
 export interface Analysis {
@@ -25,7 +26,7 @@ export interface Analysis {
   startedAt: string | null;
   completedAt: string | null;
   createdAt: string;
-  decision: { id: string; title: string; objective: string; description?: string };
+  decision: { id: string; title: string; objective: string; description?: string; timeHorizon?: string | null };
   agentExecutions?: AgentExecution[];
 }
 
@@ -54,7 +55,69 @@ export interface DebateMessage {
   createdAt: string;
 }
 
+export interface Evidence {
+  id: string;
+  findingId: string | null;
+  title: string;
+  url: string;
+  publisher: string | null;
+  publishedAt: string | null;
+  excerpt: string | null;
+}
+
+export type VerdictClassification =
+  | "PROCEED"
+  | "PROCEED_WITH_CONDITIONS"
+  | "RECONSIDER"
+  | "DO_NOT_PROCEED"
+  | "INSUFFICIENT_EVIDENCE";
+
+/** The saved record a statement of the Judge's came from. */
+export interface VerdictSource {
+  type: "finding" | "debate" | "evidence";
+  id: string;
+}
+export interface VerdictPoint {
+  text: string;
+  sources: VerdictSource[];
+}
+export interface VerdictRisk {
+  title: string;
+  explanation?: string;
+  consequence?: string;
+  mitigation?: string;
+  severity?: "CRITICAL" | "HIGH" | "MODERATE" | "LOW";
+  sources: VerdictSource[];
+}
+export interface VerdictCondition {
+  if: string;
+  then: string;
+  effect?: "STRENGTHENS" | "WEAKENS";
+  sources: VerdictSource[];
+}
+export interface VerdictAction {
+  title: string;
+  explanation?: string;
+  purpose?: string;
+  dependsOn?: string;
+  priority?: "FIRST" | "NEXT" | "LATER";
+  sources: VerdictSource[];
+}
+
+/** Saved with the Judge's run. Analyses from before this existed don't have it. */
+export interface VerdictDetail {
+  classification: VerdictClassification | null;
+  strengths: VerdictPoint[];
+  weaknesses: VerdictPoint[];
+  opportunities: VerdictPoint[];
+  open: (VerdictPoint & { kind: "ASSUMPTION" | "QUESTION" })[];
+  risks: VerdictRisk[];
+  conditions: VerdictCondition[];
+  actions: VerdictAction[];
+}
+
 export interface Verdict {
+  createdAt?: string;
   summary: string;
   assessment: string;
   strengths: string[] | null;
@@ -64,6 +127,22 @@ export interface Verdict {
   unresolvedAssumptions: string[] | null;
   recommendations: string[] | null;
   confidence: number;
+}
+
+export interface MonthPoint {
+  month: number;
+  subscribers: number;
+  revenue: number;
+  costs: number;
+  profit: number;
+}
+
+export interface SimulationTotals {
+  totalRevenue: number;
+  totalCosts: number;
+  totalProfit: number;
+  finalSubscribers: number;
+  breakEvenMonth: number | null;
 }
 
 export interface Scenario {
@@ -78,32 +157,54 @@ export interface Scenario {
   outcomes: {
     measurable?: boolean;
     model?: string | null;
-    totals?: Record<string, number> | null;
+    engineVersion?: string | null;
+    reason?: string | null;
+    appliedDefaults?: string[];
+    totals?: SimulationTotals | null;
   } | null;
   risks: string[] | null;
   recommendations: string[] | null;
+  createdAt: string;
+  simulationRuns?: {
+    id: string;
+    engineVersion: string;
+    createdAt: string;
+    output: { monthly?: MonthPoint[] } | null;
+  }[];
 }
+
+/** A calculated account of how one set of inputs differs from another. */
+export interface Difference {
+  changes: { keys: string[]; from: Record<string, unknown>; to: Record<string, unknown>; effect: number | null }[];
+  outcomes: { key: keyof SimulationTotals; from: number | null; to: number | null }[];
+  together: number | null;
+}
+
+export interface ScenarioDetail extends Scenario {
+  influence: { key: string; effect: number }[];
+  difference: Difference | null;
+}
+
+export type { ScenarioPerspectives, ScenarioStory, Milestone, ChatProposal } from "@oracle/contracts";
 
 export interface CompareRow {
   id: string;
   name: string;
   scenarioType: string;
   measurable: boolean;
-  metrics: {
-    totalRevenue?: number;
-    totalCosts?: number;
-    totalProfit?: number;
-    finalSubscribers?: number;
-    breakEvenMonth?: number | null;
-  } | null;
+  variables: Record<string, unknown> | null;
+  totals: SimulationTotals | null;
   monthlyProfit: number[] | null;
-  riskCount: number;
-  recommendationCount: number;
+  risks: string[] | null;
+  /** Against the first scenario in the comparison. */
+  difference: Difference | null;
 }
 
 export interface ChatResponse {
   answer: string;
   suggestions: string[];
+  /** A change worth trying. Only the person can run it. */
+  proposal?: ChatProposal | null;
 }
 
 // ---- Constants ----
@@ -141,6 +242,11 @@ export const STAGE_LABELS: Record<string, string> = {
 
 export const TERMINAL = ["COMPLETED", "FAILED", "CANCELLED"];
 
+/** Removes a known decision-parser artefact without altering genuine titles. */
+export function displayDecisionTitle(title: string): string {
+  return title.replace(/\?med$/i, "?").replace(/\s{2,}/g, " ").trim();
+}
+
 export function formatMoney(n: number | null | undefined): string {
   if (n == null) return "—";
   return new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 }).format(n);
@@ -168,65 +274,98 @@ const EVENT_LABELS: Record<string, string> = {
   "analysis.started": "Investigation started",
   "analysis.stage_changed": "Stage changed",
   "agent.started": "Agent activated",
+  "agent.thinking": "Agent retrying",
+  "agent.progress": "Agent progress",
+  "agent.output": "Agent output",
   "agent.completed": "Agent completed",
   "agent.failed": "Agent failed",
+  "provider.fallback": "Switching AI provider",
   "finding.created": "Finding published",
   "research.completed": "Research complete",
   "debate.started": "Debate began",
   "debate.message": "Debate message",
   "debate.completed": "Debate concluded",
   "verdict.completed": "Verdict issued",
+  "analysis.synthesizing": "Synthesizing results",
   "scenario.created": "Scenario created",
   "simulation.completed": "Simulation complete",
   "analysis.completed": "Investigation complete",
   "analysis.failed": "Investigation failed",
 };
 
-export function useAnalysisFeed(
-  analysisId: string,
-  enabled = true,
-  onEvent?: (event: AnalysisEvent) => void
-) {
-  const [feed, setFeed] = useState<FeedItem[]>([]);
-  const feedRef = useRef<FeedItem[]>([]);
+/** An event with its position in the server's log. */
+export type LoggedEvent = AnalysisEvent & { id?: string };
+
+const EVENT_TYPES = Object.keys(EVENT_LABELS);
+
+function eventKey(event: LoggedEvent): string {
+  return event.id ?? `${event.type}|${event.timestamp}|${JSON.stringify(event.data)}`;
+}
+
+/**
+ * Subscribes to an analysis. `events` holds every event once and in order, even
+ * though the server replays its log each time the connection is re-established.
+ *
+ * The server says when an analysis is over, and the connection closes. Pass a new
+ * `run` to open it again, after an analysis has been resumed.
+ */
+export function useAnalysisEvents(analysisId: string, onEvent?: (event: LoggedEvent) => void, onEnd?: () => void, run = 0) {
+  const [events, setEvents] = useState<LoggedEvent[]>([]);
   const [connected, setConnected] = useState(false);
   const onEventRef = useRef(onEvent);
   onEventRef.current = onEvent;
+  const onEndRef = useRef(onEnd);
+  onEndRef.current = onEnd;
 
   useEffect(() => {
-    if (!enabled) return;
-    const source = new EventSource(`/api/v1/analyses/${analysisId}/events`, {
-      withCredentials: true,
-    });
-    source.onopen = () => setConnected(true);
-    source.onerror = () => setConnected(false);
-    source.onmessage = (e: MessageEvent) => {
+    const seen = new Set<string>();
+    let source: EventSource;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    let failures = 0;
+    setEvents([]);
+
+    const receive = (e: MessageEvent) => {
+      let event: LoggedEvent;
       try {
-        const event = JSON.parse(e.data) as AnalysisEvent;
-        onEventRef.current?.(event);
-        const label = EVENT_LABELS[event.type] ?? event.type;
-        const detail =
-          typeof event.data?.agent === "string"
-            ? ` — ${String(event.data.agent).toLowerCase().replace(/_/g, " ")}`
-            : typeof event.data?.title === "string"
-              ? ` — ${event.data.title}`
-              : "";
-        const item: FeedItem = {
-          type: event.type,
-          label: label + detail,
-          at: event.timestamp,
-        };
-        feedRef.current = [...feedRef.current.slice(-59), item];
-        setFeed(feedRef.current);
+        event = JSON.parse(e.data) as LoggedEvent;
       } catch {
-        // ignore malformed events
+        return;
       }
+      if (!event.type) return;
+      const key = eventKey(event);
+      if (seen.has(key)) return;
+      seen.add(key);
+      setEvents((prev) => [...prev, event]);
+      onEventRef.current?.(event);
     };
+    const open = () => {
+      source = new EventSource(`/api/v1/analyses/${analysisId}/events`, { withCredentials: true });
+      source.onopen = () => {
+        failures = 0;
+        setConnected(true);
+      };
+      source.onerror = () => {
+        setConnected(false);
+        // The browser reconnects after a drop, but gives up for good on an error page.
+        if (source.readyState !== EventSource.CLOSED) return;
+        retry = setTimeout(open, Math.min(30_000, 2000 * 2 ** failures++));
+      };
+      source.addEventListener("stream.end", () => {
+        source.close();
+        setConnected(false);
+        onEndRef.current?.();
+      });
+      source.onmessage = receive;
+      // The API names its events, and named events never reach onmessage.
+      for (const type of EVENT_TYPES) source.addEventListener(type, receive);
+    };
+    open();
     return () => {
+      clearTimeout(retry);
       source.close();
       setConnected(false);
     };
-  }, [analysisId, enabled]);
+  }, [analysisId, run]);
 
-  return { feed, connected };
+  return { events, connected };
 }

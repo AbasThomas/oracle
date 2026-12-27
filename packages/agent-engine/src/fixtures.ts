@@ -147,53 +147,108 @@ export interface DebateTurnFixture {
   }[];
 }
 
+type FixtureTurn = [
+  type: "CHALLENGE" | "DEFENSE" | "COUNTERARGUMENT" | "REVISION" | "CONCESSION",
+  line: (finding: string) => string,
+];
+
+/** Keyed "speaker>listener". Generic, but written the way the live prompts ask for. */
+const CHALLENGE_LINES: Record<string, FixtureTurn> = {
+  "skeptic>strategist": ["CHALLENGE", (f) => `Hold on! "${f}" — who's actually tested that? Show me one number that isn't a guess.`],
+  "red_team>strategist": ["CHALLENGE", () => "Okay... say it goes badly. What breaks first, and how soon would we even notice?"],
+  "skeptic>advocate": ["CHALLENGE", (f) => `Oh, I want to like this, I do! But "${f}" is hope, not evidence. What if the upside never shows up?`],
+  "red_team>advocate": ["CHALLENGE", () => "Wait! What if a bigger rival copies the idea in month one? What's left of your case then?"],
+  "skeptic>researcher": ["CHALLENGE", (f) => `"${f}". Right... So how much don't we know, and does it change the answer?`],
+  "red_team>researcher": ["CHALLENGE", () => "No, no, hold on! Here's what bothers me. If we've got this wrong, we won't find out until the money's gone."],
+};
+
+const REPLY_LINES: Record<string, FixtureTurn> = {
+  "strategist>skeptic": ["REVISION", () => "Nobody has. Not yet! That's exactly why I'd start small: run a pilot, get your number, and then decide."],
+  "strategist>red_team": ["DEFENSE", () => "The budget, probably. So we agree what we're willing to lose before we start, and we stop when we hit it."],
+  "advocate>skeptic": ["DEFENSE", () => "Then we've lost a little, and we've learned a lot! That's the whole point: the downside has a floor, and the upside doesn't."],
+  "advocate>red_team": ["CONCESSION", () => "Hmm... less, I'll admit. A head start helps, but it won't hold off a serious competitor for long."],
+  "researcher>skeptic": ["CONCESSION", () => "Quite a lot, honestly. And yes, it could change the answer. I'd treat this as an open question, not a finding."],
+  "researcher>red_team": ["DEFENSE", () => "Not if we look first! A handful of customer interviews costs almost nothing, and they'd tell us early."],
+};
+
+const FOLLOW_UP_LINES: Record<string, FixtureTurn> = {
+  "skeptic>strategist": ["CONCESSION", () => "Okayy! A small test, I can live with."],
+  "red_team>strategist": ["CONCESSION", () => "Good! Write that number down now, though, before anyone gets attached."],
+  "skeptic>advocate": ["COUNTERARGUMENT", () => "Oh, come on! A floor you haven't measured isn't a floor. I'd still want that figure."],
+  "red_team>advocate": ["CONCESSION", () => "Thank you! Then let's not pretend the head start is the plan."],
+  "skeptic>researcher": ["CONCESSION", () => "That I respect. Let's go and find out."],
+  "red_team>researcher": ["CONCESSION", () => "Fine! Interviews first, then spend. Okay?"],
+};
+
 export function debateFixture(
   author: string,
   target: string,
-  kind: "challenge" | "response",
+  kind: "challenge" | "response" | "followup",
   referencedFindingId: string,
-  findingTitle: string
+  findingTitle: string,
+  /** For a response: everyone who challenged the author, answered one by one. */
+  challengers: string[] = [target]
 ): unknown {
-  if (kind === "challenge") {
-    return {
-      messages: [
-        {
-          authorAgent: author,
-          targetAgent: target,
-          messageType: "CHALLENGE",
-          referencedFindingId,
-          content: `The finding "${findingTitle}" rests on an assumption that has not been validated against external evidence. What data supports the projected outcome?`,
-        },
-      ],
-    };
-  }
+  const [lines, fallback]: [Record<string, FixtureTurn>, FixtureTurn] =
+    kind === "challenge"
+      ? [CHALLENGE_LINES, ["CHALLENGE", (f) => `Hold on! "${f}" — what are we basing that on?`]]
+      : kind === "followup"
+        ? [FOLLOW_UP_LINES, ["CONCESSION", () => "Okay! That's fair."]]
+        : [REPLY_LINES, ["DEFENSE", (f) => `I'd stand by "${f}", but let's treat it as something to test.`]];
+  const listeners = kind === "response" ? [...new Set(challengers)].slice(0, 3) : [target];
   return {
-    messages: [
-      {
-        authorAgent: author,
-        targetAgent: target,
-        messageType: "DEFENSE",
-        referencedFindingId,
-        content: `Re "${findingTitle}": the reasoning holds under the stated constraints, though confidence is reduced pending validation. I propose treating it as a testable hypothesis with explicit kill criteria rather than a settled conclusion.`,
-      },
-    ],
+    messages: listeners.map((listener) => {
+      const [messageType, line] = lines[`${author}>${listener}`] ?? fallback;
+      return { authorAgent: author, targetAgent: listener, messageType, referencedFindingId, content: line(findingTitle) };
+    }),
   };
 }
 
 export function judgeFixture(input: { decisionTitle: string }): unknown {
   return {
-    summary: `Investigation of "${input.decisionTitle}" surfaced real opportunities alongside material unvalidated assumptions.`,
-    assessment:
-      "Conditionally favorable. The decision has asymmetric upside if executed with staged gates, but proceeds on assumptions that require validation before full commitment.",
-    strengths: ["Clear objective and bounded downside via phased approach", "Multiple strategic options identified"],
-    weaknesses: ["Key demand assumptions unverified", "Timeline may be optimistic"],
-    risks: ["Slow adoption compounding fixed costs", "Competitive response"],
-    opportunities: ["Reuse of existing assets", "Optionality from pilot stage"],
-    unresolvedAssumptions: ["Target-market demand", "Execution capacity"],
+    classification: "PROCEED_WITH_CONDITIONS",
+    summary: "Go ahead, but only as a small paid pilot until someone has measured real demand.",
+    assessment: `The case for "${input.decisionTitle}" is promising, and a staged start keeps the downside small. What's missing is proof. Nobody has shown that enough people would pay, and that gap decides the outcome.`,
+    strengths: [
+      { text: "A phased start tests demand before the full budget is committed.", refs: ["F1", "D3"] },
+      { text: "The existing team, brand and customers lower the cost of trying.", refs: ["F2"] },
+    ],
+    weaknesses: [
+      { text: "Demand in the target market is assumed, not measured.", refs: ["F3", "F9"] },
+      { text: "The timeline leaves no room for regulatory or hiring delays.", refs: ["F4"] },
+    ],
+    risks: [
+      {
+        title: "Slow adoption burns the runway",
+        explanation: "Fixed costs continue whether or not customers arrive.",
+        consequence: "The money could run out before the idea has had a fair test.",
+        severity: "critical",
+        mitigation: "Agree the most you are willing to lose, and stop when you reach it.",
+        refs: ["F5"],
+      },
+      {
+        title: "A bigger rival copies the move",
+        explanation: "The launch is visible, and incumbents can undercut it.",
+        consequence: "A head start alone would not protect the position for long.",
+        severity: "moderate",
+        mitigation: "Compete on something a rival can't copy quickly, such as existing customer relationships.",
+        refs: ["F6"],
+      },
+    ],
+    opportunities: ["The pilot leaves something reusable even if the launch stops there."],
+    unresolvedAssumptions: [
+      { text: "Enough people in the target market will pay for this.", kind: "assumption", refs: ["F3"] },
+      { text: "The team can run a pilot without neglecting existing customers.", kind: "assumption", refs: ["F2"] },
+      { text: "How large is the reachable market?", kind: "question", refs: ["F9"] },
+    ],
+    conditions: [
+      { if: "A paid pilot shows people will buy at the planned price", then: "the main objection falls away and a full launch is easier to justify", effect: "strengthens", refs: ["F1", "F3"] },
+      { if: "Uptake is slow while fixed costs keep running", then: "the launch should pause before the agreed loss limit is reached", effect: "weakens", refs: ["F5"] },
+    ],
     recommendations: [
-      "Run a paid pilot with explicit success metrics before full commitment",
-      "Set kill criteria and milestone-based funding",
-      "Commission external market research to close the evidence gap",
+      { title: "Set a loss limit", explanation: "Write down the amount and the date at which you would stop.", priority: "first", purpose: "Keeps a slow start from draining the main business.", refs: ["F5", "F8"] },
+      { title: "Run a small paid pilot", explanation: "Charge real customers the planned price.", priority: "next", purpose: "Replaces the demand assumption with a number.", dependsOn: "An agreed loss limit.", refs: ["F1", "F3"] },
+      { title: "Interview target customers", explanation: "Ask how they solve this today and what they pay.", priority: "next", purpose: "Begins to close the market-size gap.", refs: ["F9"] },
     ],
     confidence: 0.62,
   };
@@ -259,6 +314,9 @@ export function chatFixture(input: {
   verdictAssessment?: string | null;
   scenarioNames?: string[];
   scenarioName?: string | null;
+  message?: string;
+  /** Monthly churn of the scenario being viewed, if it has one. */
+  churn?: number | null;
 }): unknown {
   const scenarioBit = input.scenarioName
     ? ` Regarding "${input.scenarioName}": this branch inherits the parent scenario's assumptions with your modifications applied — compare its simulated totals against the baseline before committing.`
@@ -274,6 +332,15 @@ export function chatFixture(input: {
       "Why did the Skeptic disagree?",
       "What evidence supports this conclusion?",
     ],
+    ...(input.churn && /what (?:if|would)|alternative|try/i.test(input.message ?? "")
+      ? {
+          proposal: {
+            name: "Twice as many leave",
+            change: "Customers leave twice as fast",
+            variables: { monthlyChurnRate: Math.min(1, input.churn * 2) },
+          },
+        }
+      : {}),
   };
 }
 
@@ -301,6 +368,7 @@ export function interpretFixture(input: { text: string }): unknown {
 export function perspectivesFixture(input: {
   scenarioName: string;
   scenarioType: string;
+  isBranch?: boolean;
 }): unknown {
   const takes: Record<string, string> = {
     STRATEGIST: `"${input.scenarioName}" opens the strongest growth path if early traction holds — the strategic optionality is worth protecting.`,
@@ -312,5 +380,46 @@ export function perspectivesFixture(input: {
   };
   return {
     perspectives: Object.entries(takes).map(([agent, take]) => ({ agent, take })),
+    story: {
+      narrative: `In "${input.scenarioName}", the first weeks decide most of what follows. Early customers either stay and bring others, or leave before the idea has proved itself.`,
+      opportunities: ["A smaller launch leaves room to learn before spending more"],
+      risks: ["Early numbers could look better than they are"],
+      constraints: ["The team can only support one new market at a time"],
+      dependencies: ["Someone owns retention from the first month"],
+      wouldChangeIt: ["More customers leaving than expected in the first quarter"],
+      milestones: [
+        { month: 1, when: "At launch", title: "First paying customers", detail: "The offer meets real buyers for the first time.", dependsOn: ["Starting customers"] },
+        { month: 4, when: "Early on", title: "Do they stay?", detail: "The first renewals show whether people keep paying.", turningPoint: true, dependsOn: ["Customers lost each month"] },
+        { month: 9, when: "Later", title: "Expand or hold", detail: "There is enough evidence to put in more money, or to stop.", turningPoint: true, dependsOn: ["Monthly growth", "Running costs per month"] },
+      ],
+      ...(input.isBranch
+        ? { versusParent: { risksUp: ["Less room for a slow start"], risksDown: [], opportunitiesGained: ["A clearer test of demand"], opportunitiesLost: [] } }
+        : {}),
+    },
+  };
+}
+
+/** Two narrower futures that move real inputs, when there are any to move. */
+export function grownBranchesFixture(input: { scenarioName: string; variables: Record<string, unknown> }): unknown {
+  const n = (key: string) => (typeof input.variables[key] === "number" ? (input.variables[key] as number) : null);
+  const churn = n("monthlyChurnRate");
+  const costs = n("operatingCosts");
+  return {
+    branches: [
+      {
+        name: "Customers stay longer",
+        description: `Within "${input.scenarioName}", fewer people cancel once they have started.`,
+        assumptions: { retention: "better than expected" },
+        variables: churn === null ? {} : { monthlyChurnRate: Math.round(churn * 600) / 1000 },
+        risks: ["Retention may only hold for the earliest customers"],
+      },
+      {
+        name: "Costs creep up",
+        description: `Within "${input.scenarioName}", support and staffing cost more than planned.`,
+        assumptions: { costControl: "weaker than planned" },
+        variables: costs === null ? {} : { operatingCosts: Math.round(costs * 1.3) },
+        risks: ["Higher costs shorten the time left to prove demand"],
+      },
+    ],
   };
 }

@@ -1,11 +1,5 @@
-import { EntryScreen } from "@/components/oracle/entry-screen";
-import { TopBar } from "@/components/oracle/top-bar";
+import { LandingPage } from "@/components/oracle/landing-page";
 
 export default function HomePage() {
-  return (
-    <div className="flex min-h-screen flex-col bg-black">
-      <TopBar />
-      <EntryScreen />
-    </div>
-  );
+  return <LandingPage />;
 }

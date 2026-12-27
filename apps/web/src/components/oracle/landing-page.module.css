@@ -1,0 +1,1195 @@
+/* Landing page only. landing-stage.ts moves everything marked data-fx, using
+   transforms and opacity alone. Don't animate those elements from here as well. */
+
+.page {
+  --page: #080808;
+  font-family: var(--font-landing), system-ui, sans-serif;
+  font-feature-settings: normal;
+  background: var(--page);
+  color: #f5f5f5;
+}
+/* Headlines are thin. At this size a fine line is easier to read than a heavy one. */
+.greet,
+.intro h1,
+.cast h2,
+.side h2,
+.decide h2,
+.futures h2,
+.begin h2 {
+  font-weight: 300;
+}
+.page [data-fx] {
+  will-change: transform;
+}
+.page :is(a, button, select, input):focus-visible {
+  outline: 3px solid currentColor;
+  outline-offset: 4px;
+}
+.stage {
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  height: 100svh;
+  overflow: hidden;
+  container-type: size;
+  /* Debate sides sit one above the other on narrow screens. */
+  --stacked: 1;
+  --edge: 20px;
+  --bar: 68px;
+  --foot: 148px;
+  --ink: #f5f5f5;
+}
+.stage[data-ink="dark"] {
+  --ink: #080808;
+}
+.scene {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  color: #080808;
+  visibility: hidden;
+}
+.scene[data-scene="intro"] {
+  visibility: visible;
+}
+.scene:is([data-scene="intro"], [data-scene="explore"], [data-scene="begin"]) {
+  color: #f5f5f5;
+}
+.flood,
+.sheet,
+.band {
+  position: absolute;
+  background: var(--field);
+  pointer-events: none;
+}
+.flood {
+  left: 0;
+  top: 0;
+  width: 1000px;
+  height: 1000px;
+  border-radius: 50%;
+}
+.sheet {
+  inset: 0;
+}
+.band {
+  left: 0;
+  right: 0;
+  height: 33.6%;
+  transform-origin: 0 50%;
+}
+.band:nth-of-type(2) {
+  top: 33.2%;
+}
+.band:nth-of-type(3) {
+  bottom: 0;
+}
+/* Content sits above the colour it arrives in. */
+.cast,
+.decide,
+.futures,
+.begin {
+  position: relative;
+}
+.slot {
+  position: relative;
+  display: block;
+  aspect-ratio: 1;
+  flex-shrink: 0;
+}
+
+/* ── Always there ──────────────────────────────── */
+.bar {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  height: var(--bar);
+  padding: 0 var(--edge);
+  color: var(--ink);
+  transition: color 300ms;
+}
+.wordmark {
+  font-size: 17px;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+}
+.following {
+  /* Beside the name, clear of the line down the middle of the debate. */
+  display: none;
+  min-width: 0;
+  flex: 1;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 400ms, visibility 400ms;
+}
+.following[data-on] {
+  opacity: 1;
+  visibility: visible;
+}
+.following select {
+  width: 100%;
+  max-width: 330px;
+  min-height: 44px;
+  background: transparent;
+  color: inherit;
+  font-size: 16px;
+  text-overflow: ellipsis;
+  field-sizing: content;
+  cursor: pointer;
+}
+.following option {
+  background: #101010;
+  color: #f5f5f5;
+}
+.sound {
+  margin-left: auto;
+}
+.sound:hover {
+  opacity: 0.6;
+}
+.open {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  border-radius: 99px;
+  border: 1px solid currentColor;
+  padding: 0 20px;
+  font-size: 15px;
+  font-weight: 400;
+  transition: background 200ms, color 200ms;
+}
+.open:hover {
+  background: #f5f5f5;
+  border-color: #f5f5f5;
+  color: #080808;
+}
+.stage[data-ink="dark"] .open:hover {
+  background: #080808;
+  border-color: #080808;
+  color: #f5f5f5;
+}
+.pill {
+  min-height: 52px;
+  border-radius: 99px;
+  background: #f5f5f5;
+  color: #080808;
+  padding: 0 30px;
+  font-size: 18px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: transform 260ms cubic-bezier(0.34, 1.6, 0.64, 1);
+}
+.pill:hover {
+  transform: scale(1.05);
+}
+.pill:active {
+  transform: scale(0.96);
+}
+
+.orbs {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  pointer-events: none;
+}
+.orbs[data-front] {
+  z-index: 50;
+}
+/* Blending would force every orb through an extra pass each frame. */
+.orbs > div span {
+  mix-blend-mode: normal !important;
+}
+/* The porthole already frames the orb. */
+.page [data-socket] {
+  display: none;
+}
+.orbs > div {
+  visibility: hidden;
+  position: absolute;
+  left: 0;
+  top: 0;
+  will-change: transform, opacity;
+}
+/* Every orb sits in its own dark porthole, so it holds its own on any colour. */
+.disc {
+  position: absolute;
+  inset: -9%;
+  border-radius: 50%;
+  background: #080808;
+}
+
+.guide {
+  position: absolute;
+  z-index: 25;
+  left: var(--edge);
+  right: var(--edge);
+  bottom: 18px;
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  min-height: 52px;
+  color: var(--ink);
+  opacity: 0;
+  transition: opacity 500ms 300ms, color 300ms;
+}
+.guide[data-on] {
+  opacity: 1;
+}
+.guide button {
+  width: 46px;
+  height: 46px;
+  flex-shrink: 0;
+  border-radius: 50%;
+}
+.guide p {
+  max-width: 34ch;
+  font-size: 16px;
+  font-weight: 400;
+  line-height: 1.25;
+}
+/* ORACLE is on stage in these two, so its usual seat is empty. */
+.guide:is([data-scene-now="intro"], [data-scene-now="begin"]) button {
+  display: none;
+}
+
+.lineup {
+  position: absolute;
+  z-index: 24;
+  left: var(--edge);
+  right: var(--edge);
+  bottom: 86px;
+  display: flex;
+  justify-content: space-between;
+  color: #080808;
+  visibility: hidden;
+}
+.lineup button {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+}
+.lineup [data-slot] {
+  display: block;
+  width: 30px;
+  height: 30px;
+}
+.lineup button::before {
+  content: "";
+  position: absolute;
+  inset: 2px;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  transition: border-color 300ms;
+}
+.lineup button[aria-current]::before {
+  border-color: rgba(8, 8, 8, 0.55);
+}
+.lineup button > span:last-child {
+  display: none;
+}
+
+/* ── ORACLE says hello ─────────────────────────── */
+.hello {
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  overflow: hidden;
+}
+/* Leaving, a ring of light runs outwards from ORACLE: a pale disc with a dark one
+   close behind it. The page underneath is the same black, so it is simply there after. */
+.hello {
+  background: #080808;
+}
+.wave {
+  position: absolute;
+  left: calc(50% - 30vmax);
+  top: calc(28.5svh - 30vmax);
+  width: 60vmax;
+  height: 60vmax;
+  border-radius: 50%;
+  background: #f5f5f5;
+  transform: scale(0);
+  will-change: transform;
+}
+.wave + .wave {
+  background: #080808;
+}
+.hello[data-leaving] {
+  pointer-events: none;
+}
+.hello[data-leaving] .wave {
+  animation: wave 1080ms cubic-bezier(0.5, 0, 0.3, 1) both;
+}
+.hello[data-leaving] .wave + .wave {
+  animation-delay: 130ms;
+}
+@keyframes wave {
+  to { transform: scale(3.2); }
+}
+.helloWords {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  height: 100%;
+  padding: 15svh 20px 0;
+  text-align: center;
+  transition: opacity 160ms;
+}
+.hello[data-leaving] .helloWords,
+.hello[data-leaving] .skip {
+  opacity: 0;
+}
+.greet {
+  margin-top: 5svh;
+  min-height: 3.2em;
+  max-width: 21ch;
+  font-size: clamp(26px, 3.6vw, 48px);
+  font-weight: 400;
+  line-height: 1.12;
+  letter-spacing: -0.04em;
+  text-wrap: balance;
+}
+.greet[data-big] {
+  min-height: 1.6em;
+  font-size: clamp(64px, 12vw, 170px);
+  font-weight: 300;
+  line-height: 1;
+}
+.choices {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  margin-top: 2.4svh;
+}
+.choices button {
+  min-height: 52px;
+  border-radius: 99px;
+  border: 1px solid rgba(245, 245, 245, 0.4);
+  padding: 0 24px;
+  font-size: 17px;
+  font-weight: 400;
+  opacity: 0;
+  transform: translateY(28px) scale(0.9);
+  pointer-events: none;
+  transition: opacity 400ms, transform 560ms cubic-bezier(0.34, 1.6, 0.64, 1), background 160ms, color 160ms;
+}
+.choices[data-ready] button {
+  opacity: 1;
+  transform: none;
+  pointer-events: auto;
+}
+.choices button:is(:hover, :focus-visible) {
+  background: #f5f5f5;
+  color: #080808;
+}
+.soundOn {
+  position: absolute;
+  left: var(--edge);
+  top: 12px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  border-radius: 99px;
+  border: 1px solid rgba(245, 245, 245, 0.5);
+  padding: 0 20px 0 16px;
+  font-size: 16px;
+  transition: background 160ms, color 160ms;
+}
+.soundOn:hover {
+  background: #f5f5f5;
+  color: #080808;
+}
+.skip {
+  position: absolute;
+  right: var(--edge);
+  top: 12px;
+  min-height: 44px;
+  padding: 0 8px;
+  font-size: 15px;
+  color: #a1a1a1;
+}
+.skip:hover {
+  color: #f5f5f5;
+}
+
+/* ── The question ──────────────────────────────── */
+.intro {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  height: 100%;
+  padding: var(--bar) var(--edge) 100px;
+}
+.intro h1 {
+  position: relative;
+  max-width: 11ch;
+  font-size: min(15cqw, 12cqh);
+  font-weight: 300;
+  line-height: 0.96;
+  letter-spacing: -0.04em;
+}
+.introOrb {
+  position: absolute;
+  right: var(--edge);
+  top: calc(var(--bar) + 2cqh);
+  width: min(52cqw, 28cqh);
+}
+.introFoot {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 20px;
+  margin-top: 26px;
+}
+.introFoot p {
+  max-width: 46ch;
+  font-size: 17px;
+  line-height: 1.5;
+  color: #c9c9c9;
+}
+.word {
+  display: inline-block;
+  overflow: hidden;
+  padding: 0.06em 0.05em 0.14em 0;
+  margin-bottom: -0.2em;
+  white-space: pre;
+  vertical-align: top;
+}
+.word > span {
+  display: inline-block;
+}
+/* Before ORACLE steps aside the words wait below their line. */
+.intro .word > span {
+  transform: translate3d(0, 118%, 0);
+  transition: transform 1100ms cubic-bezier(0.19, 1, 0.22, 1);
+  transition-delay: calc(880ms + var(--n) * 70ms);
+}
+.intro[data-arrived] .word > span {
+  transform: none;
+}
+.introFoot {
+  opacity: 0;
+  transition: opacity 700ms 1500ms;
+}
+.intro[data-arrived] .introFoot {
+  opacity: 1;
+}
+
+/* ── The cast ──────────────────────────────────── */
+.cast {
+  /* --ems is the width of this name, so it runs from edge to edge. */
+  --name: min(calc((100cqw - 2 * var(--edge)) / var(--ems)), 38cqh);
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  padding: calc(var(--bar) + 4px) var(--edge) var(--foot);
+}
+.cast h2 {
+  font-size: var(--name);
+  font-weight: 200;
+  line-height: 0.92;
+  letter-spacing: -0.045em;
+  white-space: nowrap;
+}
+/* The name climbs out from behind its own baseline. */
+.cast h2 {
+  overflow: hidden;
+  margin: 0 calc(var(--edge) * -1);
+  padding: 0 var(--edge) 0.16em;
+  margin-bottom: -0.1em;
+}
+.cast h2 > span {
+  display: block;
+  width: max-content;
+}
+.castBody {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column-reverse;
+  justify-content: space-between;
+  min-height: 0;
+}
+.cast blockquote > p {
+  max-width: 24ch;
+  font-size: clamp(21px, min(6cqw, 3.4cqh), 28px);
+  font-weight: 400;
+  line-height: 1.16;
+  letter-spacing: -0.015em;
+}
+.castOrb {
+  align-self: flex-end;
+  width: min(58cqw, 32cqh);
+  margin: 3cqh 5cqw 0 0;
+  border-radius: 50%;
+  cursor: pointer;
+}
+.hear {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 16px;
+  margin-top: 14px;
+  font-size: 16px;
+}
+.hear button {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 44px;
+  font-weight: 500;
+}
+.hear button > span {
+  display: grid;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  border-radius: 50%;
+  background: #080808;
+  color: #f5f5f5;
+  transition: transform 260ms cubic-bezier(0.34, 1.6, 0.64, 1);
+}
+.hear button:hover > span {
+  transform: scale(1.14);
+}
+
+/* ── The argument ──────────────────────────────── */
+.debate {
+  position: relative;
+  height: 100%;
+  --split: 50;
+}
+.side {
+  position: absolute;
+  overflow: hidden;
+}
+.side[data-side="ADVOCATE"] {
+  inset: 0 0 calc(100% - var(--split) * 1%) 0;
+}
+.side[data-side="SKEPTIC"] {
+  inset: calc(var(--split) * 1%) 0 0 0;
+}
+.side > div {
+  position: absolute;
+  left: var(--edge);
+  right: var(--edge);
+}
+.side[data-side="ADVOCATE"] > div {
+  bottom: 34px;
+}
+.side[data-side="SKEPTIC"] > div {
+  top: 34px;
+}
+.sideOrb {
+  position: absolute;
+  right: 2cqw;
+  bottom: calc(100% - 9cqh);
+  width: min(20cqw, 10.5cqh);
+}
+.side h2 {
+  font-size: min(13cqw, 9cqh);
+  font-weight: 300;
+  line-height: 1;
+  letter-spacing: -0.04em;
+}
+.side[data-side="SKEPTIC"] .sideOrb {
+  bottom: auto;
+  top: 0;
+}
+.side p {
+  max-width: min(34ch, 76%);
+  margin-top: 12px;
+  font-size: clamp(17px, 2.1cqh, 26px);
+  font-weight: 400;
+  line-height: 1.25;
+  opacity: 0;
+  transform: translateY(26px);
+  transition: opacity 450ms, transform 600ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.side p[data-said] {
+  opacity: 0.62;
+  transform: none;
+}
+.side p[data-now] {
+  opacity: 1;
+}
+.handle {
+  position: absolute;
+  z-index: 26;
+  left: 0;
+  right: 0;
+  top: calc(var(--split) * 1%);
+  height: 56px;
+  margin-top: -28px;
+}
+.handle::before {
+  content: "";
+  position: absolute;
+  inset: 26px 0;
+  background: #080808;
+}
+.handle > [data-anchor] {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+}
+.handle input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: ns-resize;
+  touch-action: none;
+}
+.grip {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  display: grid;
+  place-items: center;
+  width: 74px;
+  height: 74px;
+  margin: -37px;
+  border-radius: 50%;
+  background: #080808;
+  color: #f5f5f5;
+  font-size: 15px;
+  font-weight: 500;
+  pointer-events: none;
+  transition: scale 260ms cubic-bezier(0.34, 1.6, 0.64, 1);
+}
+.handle:hover .grip,
+.debate[data-dragging] .grip {
+  scale: 1.18;
+}
+.handle input:focus-visible ~ .grip {
+  outline: 3px solid #080808;
+  outline-offset: 4px;
+}
+
+/* ── The verdict ───────────────────────────────── */
+.decide {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 3cqh;
+  height: 100%;
+  padding: var(--bar) var(--edge) 84px;
+}
+.judgeOrb {
+  width: min(44cqw, 22cqh);
+  margin: 2cqh 0 0 5cqw;
+}
+.decide h2 {
+  max-width: 12ch;
+  font-size: min(14.6cqw, 10.4cqh);
+  font-weight: 300;
+  line-height: 0.94;
+  letter-spacing: -0.045em;
+}
+.decideFoot {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  font-size: 17px;
+  line-height: 1.4;
+}
+.decideFoot > p {
+  max-width: 40ch;
+  font-weight: 400;
+}
+.decideFoot ul {
+  list-style: disc;
+  padding-left: 20px;
+}
+.decideFoot .hear {
+  margin-top: 0;
+}
+
+/* ── The futures ───────────────────────────────── */
+.futures {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  padding: calc(var(--bar) + 8px) var(--edge) 96px;
+}
+.futures h2 {
+  font-size: min(7.5cqw, 11cqh);
+  font-weight: 300;
+  line-height: 0.95;
+  letter-spacing: -0.045em;
+  white-space: nowrap;
+}
+.chart {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  margin: 5cqh 0 3cqh;
+}
+.origin {
+  position: absolute;
+  left: 0;
+  /* Centred with a margin: the stage reads resting places, which ignore transforms. */
+  margin-top: calc(min(13cqw, 11cqh) / -2);
+}
+.futureOrb {
+  width: min(13cqw, 11cqh);
+}
+.plot {
+  position: absolute;
+  inset: 0 116px 0 min(13cqw, 11cqh);
+}
+.plot svg {
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+.end {
+  position: absolute;
+  left: 100%;
+  padding-left: 12px;
+  transform: translateY(-50%);
+  white-space: nowrap;
+  line-height: 1.1;
+}
+.end span {
+  display: block;
+  font-size: 14px;
+  color: #a1a1a1;
+}
+.end span:first-child {
+  font-size: clamp(22px, min(3.4cqw, 5cqh), 50px);
+  font-weight: 300;
+  letter-spacing: -0.03em;
+}
+.control label {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  font-size: 18px;
+  font-weight: 400;
+}
+.control output {
+  font-size: clamp(28px, 4cqw, 46px);
+  font-weight: 300;
+  letter-spacing: -0.03em;
+}
+.control > p {
+  font-size: 15px;
+  color: #a1a1a1;
+}
+.slider {
+  appearance: none;
+  width: 100%;
+  height: 48px;
+  background: transparent;
+  cursor: grab;
+}
+.slider:active {
+  cursor: grabbing;
+}
+.slider::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 3px;
+  background: linear-gradient(to right, #f5f5f5 var(--at), rgba(255, 255, 255, 0.22) var(--at));
+}
+.slider::-moz-range-track {
+  height: 6px;
+  border-radius: 3px;
+  background: linear-gradient(to right, #f5f5f5 var(--at), rgba(255, 255, 255, 0.22) var(--at));
+}
+.slider::-webkit-slider-thumb {
+  appearance: none;
+  width: 40px;
+  height: 40px;
+  margin-top: -17px;
+  border-radius: 50%;
+  background: #e58bc4;
+  border: 6px solid #080808;
+  box-shadow: 0 0 0 3px #e58bc4;
+}
+.slider::-moz-range-thumb {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: #e58bc4;
+  border: 6px solid #080808;
+  box-shadow: 0 0 0 3px #e58bc4;
+}
+
+/* ── Your turn ─────────────────────────────────── */
+.curtain {
+  position: absolute;
+  inset: 0;
+  z-index: 15;
+  display: flex;
+  pointer-events: none;
+}
+.curtain span {
+  flex: 1;
+  margin-right: -1px;
+  visibility: hidden;
+  will-change: transform;
+}
+.begin {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6cqh;
+  height: 100%;
+  padding: var(--bar) var(--edge) 84px;
+}
+.company {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2cqw;
+}
+.companion {
+  width: min(9cqw, 11cqh);
+}
+.companyOrb {
+  width: min(26cqw, 24cqh);
+  margin: 0 1.4cqw;
+}
+.begin form {
+  width: min(100%, 1060px);
+}
+.begin h2 {
+  font-size: clamp(42px, 8.6cqw, 14cqh);
+  font-weight: 300;
+  line-height: 0.98;
+  letter-spacing: -0.045em;
+  text-align: center;
+}
+.begin form > div {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin-top: 4cqh;
+}
+.begin input {
+  flex: 1;
+  min-width: 0;
+  min-height: 64px;
+  border-bottom: 1px solid #f5f5f5;
+  background: transparent;
+  font-size: clamp(22px, 2.6cqw, 34px);
+  font-weight: 400;
+}
+.begin input::placeholder {
+  color: rgba(245, 245, 245, 0.45);
+}
+.page .begin input:focus-visible {
+  outline: none;
+  border-color: #a78bfa;
+}
+
+.footer {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  border-top: 1px solid #262626;
+  padding: 32px 20px;
+  font-size: 15px;
+  color: #a1a1a1;
+}
+.footer .wordmark {
+  color: #f5f5f5;
+}
+.footer p {
+  max-width: 60ch;
+}
+.footer nav {
+  display: flex;
+  gap: 24px;
+  color: #f5f5f5;
+}
+.footer a:hover {
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+
+@media (min-width: 900px) {
+  .stage {
+    --stacked: 0;
+    --edge: 44px;
+    --bar: 84px;
+    --foot: 118px;
+  }
+  .footer {
+    flex-direction: row;
+    align-items: baseline;
+    justify-content: space-between;
+    padding: 36px 44px;
+  }
+  .following {
+    display: flex;
+    padding-left: 20px;
+  }
+  .following select {
+    width: auto;
+  }
+  .guide {
+    right: auto;
+    bottom: 26px;
+    gap: 30px;
+  }
+  .guide button {
+    width: 62px;
+    height: 62px;
+  }
+  .guide p {
+    font-size: 18px;
+  }
+  .guide:is([data-scene-now="intro"], [data-scene-now="begin"]) {
+    bottom: 32px;
+  }
+  .lineup {
+    left: auto;
+    bottom: 26px;
+    gap: 14px;
+  }
+  .lineup button {
+    width: 62px;
+    height: 62px;
+  }
+  .lineup [data-slot] {
+    width: 42px;
+    height: 42px;
+  }
+  .lineup button > span:last-child {
+    display: block;
+    position: absolute;
+    bottom: 100%;
+    left: 50%;
+    padding-bottom: 6px;
+    font-size: 15px;
+    font-weight: 500;
+    white-space: nowrap;
+    opacity: 0;
+    transform: translate(-50%, 8px);
+    transition: opacity 180ms, transform 240ms;
+  }
+  .lineup button:last-child > span:last-child {
+    left: auto;
+    right: 0;
+    transform: translate(0, 8px);
+  }
+  .lineup button:is(:hover, :focus-visible) > span:last-child {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+  .lineup button:last-child:is(:hover, :focus-visible) > span:last-child {
+    transform: none;
+  }
+
+  .choices {
+    flex-direction: row;
+  }
+
+  .intro h1 {
+    max-width: 56cqw;
+    font-size: min(9.2cqw, 16.4cqh, calc(25cqh - 72px));
+  }
+  .introOrb {
+    right: 7cqw;
+    top: 50%;
+    width: min(30cqw, 50cqh);
+    margin-top: calc(min(30cqw, 50cqh) * -0.56);
+  }
+  .introFoot {
+    flex-direction: row;
+    align-items: center;
+    gap: 36px;
+    max-width: 60cqw;
+    margin-top: 34px;
+  }
+  .introFoot p {
+    font-size: 18px;
+  }
+
+  .castBody {
+    flex-direction: row;
+    align-items: stretch;
+    gap: 5cqw;
+  }
+  .cast blockquote {
+    align-self: flex-end;
+    padding-bottom: 5cqh;
+  }
+  .cast blockquote > p {
+    max-width: 26ch;
+    font-size: clamp(26px, min(2.9cqw, 5cqh), 46px);
+  }
+  .castOrb {
+    align-self: flex-end;
+    /* Whatever height the name leaves, so the two never collide. */
+    width: min(27cqw, 36cqh, calc(100cqh - var(--bar) - var(--foot) - 1.12 * var(--name)));
+    margin: 0 4cqw 1.5cqh 0;
+  }
+
+  .side[data-side="ADVOCATE"] {
+    inset: 0 calc(100% - var(--split) * 1%) 0 0;
+  }
+  .side[data-side="SKEPTIC"] {
+    inset: 0 0 0 calc(var(--split) * 1%);
+  }
+  .side[data-side="ADVOCATE"] > div,
+  .side[data-side="SKEPTIC"] > div {
+    top: calc(var(--bar) + 2cqh);
+    bottom: auto;
+  }
+  .side[data-side="SKEPTIC"] > div {
+    left: 64px;
+  }
+  .side[data-side="ADVOCATE"] > div {
+    right: 64px;
+  }
+  .side .sideOrb,
+  .side[data-side="SKEPTIC"] .sideOrb {
+    position: relative;
+    inset: auto;
+    width: min(15cqw, 25cqh, calc(62cqh - 265px));
+    margin: 1cqh 0 min(5cqh, calc(20cqh - 104px)) 1cqw;
+  }
+  .side h2 {
+    font-size: min(6.4cqw, 14cqh);
+    white-space: nowrap;
+  }
+  .side p {
+    max-width: min(24ch, 100%);
+    margin-top: 2.4cqh;
+    font-size: clamp(19px, min(1.9cqw, 3.3cqh), 30px);
+  }
+  .handle {
+    left: calc(var(--split) * 1%);
+    right: auto;
+    top: 0;
+    width: 76px;
+    height: 100%;
+    margin: 0 0 0 -38px;
+  }
+  .handle::before {
+    inset: 0 36px;
+  }
+  .handle input {
+    cursor: ew-resize;
+  }
+
+  .decide {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    align-content: center;
+    align-items: center;
+    column-gap: 6cqw;
+    row-gap: 5cqh;
+  }
+  .judgeOrb {
+    width: min(23cqw, 36cqh);
+    margin: 0 0 0 3cqw;
+  }
+  .decide h2 {
+    max-width: 11ch;
+    font-size: min(8.2cqw, 15.5cqh);
+  }
+  .decideFoot {
+    grid-column: 2;
+    display: grid;
+    grid-template-columns: 1.1fr 1fr;
+    gap: 18px 40px;
+    max-width: 860px;
+    font-size: 18px;
+  }
+
+  .futures {
+    padding-bottom: 104px;
+  }
+  .futures h2 {
+    font-size: min(7.4cqw, 15cqh);
+  }
+  .plot {
+    right: 210px;
+    left: 11cqh;
+  }
+  .end span {
+    font-size: 16px;
+  }
+  .control {
+    display: grid;
+    grid-template-columns: 340px 1fr;
+    align-items: center;
+    gap: 0 40px;
+  }
+  .control > p {
+    grid-column: 2;
+  }
+
+  .begin form > div {
+    flex-direction: row;
+    align-items: flex-end;
+    gap: 24px;
+  }
+}
+
+/* Still layout: ordinary stacked sections, orbs in place. */
+.still .stage {
+  position: static;
+  height: auto;
+  overflow: visible;
+  container-type: inline-size;
+}
+.still .scene {
+  position: relative;
+  inset: auto;
+  min-height: 720px;
+  height: 100vh;
+  visibility: visible;
+  container-type: size;
+}
+.still .scene {
+  background: var(--field, transparent);
+}
+.still :is(.flood, .sheet, .band) {
+  display: none;
+}
+.still .bar {
+  position: relative;
+}
+.still .stage[data-ink] {
+  --ink: #f5f5f5;
+}
+.still .curtain,
+.still .lineup {
+  display: none;
+}
+.still .intro .word > span,
+.still .introFoot {
+  transform: none;
+  opacity: 1;
+  transition: none;
+}
+.still .side p {
+  transition: none;
+}
+.still .pill,
+.still .grip {
+  transition: none;
+}

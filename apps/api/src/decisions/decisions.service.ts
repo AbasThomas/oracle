@@ -9,7 +9,7 @@ import {
   type InterpretDecisionResult,
   type UpdateDecisionInput,
 } from '@oracle/contracts';
-import { createAIProvider, interpretFixture, type AIProvider } from '@oracle/agent-engine';
+import { createRoutedAIProvider, interpretFixture, type AIProvider } from '@oracle/agent-engine';
 import { PrismaService } from '../prisma/prisma.service';
 
 @Injectable()
@@ -17,7 +17,7 @@ export class DecisionsService {
   private readonly provider: AIProvider;
 
   constructor(private readonly prisma: PrismaService) {
-    this.provider = createAIProvider();
+    this.provider = createRoutedAIProvider();
   }
 
   /**
@@ -45,6 +45,7 @@ Never invent facts about the user's situation.`,
       InterpretDecisionResultSchema,
       {
         model: process.env.MODEL_SPECIALIST,
+        agentType: 'INTAKE',
         system:
           'You are ORACLE, a decision-intelligence system. Interpret the user\'s decision description precisely and conservatively.',
         temperature: 0.3,

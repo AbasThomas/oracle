@@ -74,6 +74,15 @@ describe("OrchestratorService.resolveDebate", () => {
     assert.deepEqual(updates, [{ id: "c1", resolutionStatus: "UNRESOLVED" }]);
   });
 
+  it("keeps a challenge open when the challenger isn't convinced by the answer", async () => {
+    const challenge = msg({ id: "c1" });
+    const answer = msg({ id: "a1", round: 2, authorAgent: "strategist", targetAgent: "skeptic", messageType: "DEFENSE" });
+    const reaction = msg({ id: "r1", round: 3, messageType: "COUNTERARGUMENT" });
+    const { svc, updates } = makeService([challenge, answer, reaction]);
+    await svc.resolveDebate("ana_1");
+    assert.deepEqual(updates, [{ id: "c1", resolutionStatus: "UNRESOLVED" }]);
+  });
+
   it("resolves via shared referenced finding even without matching author", async () => {
     const challenge = msg({ id: "c1", targetAgent: null, referencedFindings: ["f1"] });
     const rebuttal = msg({

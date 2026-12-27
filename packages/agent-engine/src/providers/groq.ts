@@ -1,5 +1,10 @@
 import type { ZodType } from "zod";
-import type { AIProvider, GenerateStructuredOptions } from "./types";
+import type {
+  AIProvider,
+  GenerateOptions,
+  GenerateStructuredOptions,
+  ProviderHealth,
+} from "./types";
 
 const GROQ_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions";
 const DEFAULT_MAX_RETRIES = 2;
@@ -29,7 +34,18 @@ interface GroqMessage {
 class TransientGroqError extends Error {
   constructor(
     message: string,
-    readonly retryAfterMs?: number
+    readonly retryAfterMs?: number,
+    readonly status?: number
+  ) {
+    super(message);
+  }
+}
+
+/** Non-transient HTTP failure — carries status for router classification. */
+class GroqHttpError extends Error {
+  constructor(
+    message: string,
+    readonly status: number
   ) {
     super(message);
   }
@@ -54,12 +70,20 @@ export class GroqProvider implements AIProvider {
     this.httpRetries = Number(process.env.GROQ_HTTP_RETRIES) || DEFAULT_HTTP_RETRIES;
   }
 
+  private resolveModel(options?: { model?: string; agentType?: string }): string {
+    if (options?.model) return options.model;
+    if (options?.agentType === "JUDGE" || options?.agentType === "SIMULATOR") {
+      return process.env.MODEL_JUDGE ?? "openai/gpt-oss-120b";
+    }
+    return process.env.MODEL_SPECIALIST ?? "openai/gpt-oss-20b";
+  }
+
   async generateStructured<T>(
     prompt: string,
     schema: ZodType<T>,
     options: GenerateStructuredOptions = {}
   ): Promise<T> {
-    const model = options.model ?? process.env.MODEL_SPECIALIST ?? "openai/gpt-oss-20b";
+    const model = this.resolveModel(options);
     const maxRetries = DEFAULT_MAX_RETRIES;
     const messages: GroqMessage[] = [
       {
@@ -93,7 +117,13 @@ export class GroqProvider implements AIProvider {
       }
 
       const result = schema.safeParse(parsed);
-      if (result.success) return result.data;
+      if (result.success) {
+        if (options.executionMeta) {
+          options.executionMeta.provider = this.name;
+          options.executionMeta.model = model;
+        }
+        return result.data;
+      }
 
       lastError = result.error.issues
         .slice(0, 5)
@@ -109,13 +139,102 @@ export class GroqProvider implements AIProvider {
     throw new Error(`Groq structured generation failed after ${maxRetries + 1} attempts: ${lastError}`);
   }
 
+  async generate(prompt: string, options: GenerateOptions = {}): Promise<string> {
+    const messages: GroqMessage[] = [];
+    if (options.system) messages.push({ role: "system", content: options.system });
+    messages.push({ role: "user", content: prompt });
+    return this.chatWithRetry(messages, {
+      model: this.resolveModel(options),
+      temperature: options.temperature ?? 0.4,
+      maxTokens: options.maxTokens ?? 4096,
+      jsonMode: false,
+    });
+  }
+
+  async *stream(prompt: string, options: GenerateOptions = {}): AsyncIterable<string> {
+    const messages: GroqMessage[] = [];
+    if (options.system) messages.push({ role: "system", content: options.system });
+    messages.push({ role: "user", content: prompt });
+    yield* this.chatStream(messages, {
+      model: this.resolveModel(options),
+      temperature: options.temperature ?? 0.4,
+      maxTokens: options.maxTokens ?? 4096,
+    });
+  }
+
+  async healthCheck(): Promise<ProviderHealth> {
+    try {
+      const res = await fetch("https://api.groq.com/openai/v1/models", {
+        headers: { Authorization: `Bearer ${this.apiKey}` },
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!res.ok) return { ok: false, detail: `HTTP ${res.status}` };
+      return { ok: true, detail: this.resolveModel() };
+    } catch (err) {
+      return { ok: false, detail: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  /** SSE streaming variant of chat — yields content deltas. */
+  private async *chatStream(
+    messages: GroqMessage[],
+    params: { model: string; temperature: number; maxTokens: number }
+  ): AsyncIterable<string> {
+    const res = await fetch(GROQ_ENDPOINT, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${this.apiKey}`,
+      },
+      body: JSON.stringify({
+        model: params.model,
+        messages,
+        temperature: params.temperature,
+        max_tokens: params.maxTokens,
+        stream: true,
+      }),
+      signal: AbortSignal.timeout(this.timeoutMs),
+    });
+
+    if (!res.ok || !res.body) {
+      const body = await res.text().catch(() => "");
+      throw new GroqHttpError(`Groq stream failed ${res.status}: ${body.slice(0, 300)}`, res.status);
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let idx: number;
+      while ((idx = buffer.indexOf("\n")) >= 0) {
+        const line = buffer.slice(0, idx).trim();
+        buffer = buffer.slice(idx + 1);
+        if (!line.startsWith("data:")) continue;
+        const data = line.slice(5).trim();
+        if (data === "[DONE]") return;
+        try {
+          const parsed = JSON.parse(data) as {
+            choices?: { delta?: { content?: string } }[];
+          };
+          const delta = parsed.choices?.[0]?.delta?.content;
+          if (delta) yield delta;
+        } catch {
+          // ignore malformed SSE data lines
+        }
+      }
+    }
+  }
+
   /**
    * Calls the chat endpoint with per-request timeout and exponential-backoff
    * retries on transient failures (429, 5xx, timeouts, network errors).
    */
   private async chatWithRetry(
     messages: GroqMessage[],
-    params: { model: string; temperature: number; maxTokens: number }
+    params: { model: string; temperature: number; maxTokens: number; jsonMode?: boolean }
   ): Promise<string> {
     let lastError: unknown;
     for (let attempt = 0; attempt <= this.httpRetries; attempt++) {
@@ -139,7 +258,7 @@ export class GroqProvider implements AIProvider {
 
   private async chat(
     messages: GroqMessage[],
-    params: { model: string; temperature: number; maxTokens: number }
+    params: { model: string; temperature: number; maxTokens: number; jsonMode?: boolean }
   ): Promise<string> {
     let res: Response;
     try {
@@ -154,7 +273,9 @@ export class GroqProvider implements AIProvider {
           messages,
           temperature: params.temperature,
           max_tokens: params.maxTokens,
-          response_format: { type: "json_object" },
+          ...(params.jsonMode === false
+            ? {}
+            : { response_format: { type: "json_object" } }),
         }),
         signal: AbortSignal.timeout(this.timeoutMs),
       });
@@ -176,12 +297,12 @@ export class GroqProvider implements AIProvider {
       // emits unparseable JSON. That's a generation failure, not a client error
       // — retry it like a transient error so the model gets another shot.
       if (res.status === 400 && /json_validate_failed|validate JSON/i.test(body)) {
-        throw new TransientGroqError(message, 1_000);
+        throw new TransientGroqError(message, 1_000, res.status);
       }
       if (isTransientStatus(res.status)) {
-        throw new TransientGroqError(message, retryAfterMs);
+        throw new TransientGroqError(message, retryAfterMs, res.status);
       }
-      throw new Error(message);
+      throw new GroqHttpError(message, res.status);
     }
 
     const data = (await res.json()) as {
@@ -192,6 +313,8 @@ export class GroqProvider implements AIProvider {
     return content;
   }
 }
+
+export { TransientGroqError, GroqHttpError };
 
 function stripCodeFences(text: string): string {
   const trimmed = text.trim();

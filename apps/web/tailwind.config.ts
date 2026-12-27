@@ -11,23 +11,20 @@ const config: Config = {
         "surface-hover": "#1C1C1C",
         foreground: "#F5F5F5",
         secondary: "#A1A1A1",
-        muted: "#666666",
+        muted: "#707070",
         border: "#262626",
         "border-strong": "#383838",
         accent: "#FFFFFF",
-        // Legacy semantic aliases mapped strictly to monochrome
-        card: "#101010",
-        "card-2": "#151515",
-        primary: "#FFFFFF",
-        success: "#F5F5F5",
-        warning: "#A1A1A1",
-        danger: "#D4D4D4",
-        info: "#E5E5E5",
       },
       fontFamily: {
-        sans: ["var(--font-geist-sans)", "system-ui", "sans-serif"],
-        serif: ["var(--font-serif)", "Georgia", "serif"],
-        mono: ["var(--font-geist-mono)", "ui-monospace", "monospace"],
+        sans: ["var(--font-landing)", "system-ui", "sans-serif"],
+        mono: ["ui-monospace", "monospace"],
+      },
+      // One step finer than usual, to go with the thin headlines.
+      fontWeight: {
+        medium: "450",
+        semibold: "500",
+        bold: "600",
       },
       transitionTimingFunction: {
         oracle: "cubic-bezier(0.22, 1, 0.36, 1)",

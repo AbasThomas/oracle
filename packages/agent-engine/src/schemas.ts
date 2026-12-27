@@ -18,6 +18,7 @@ export const EvidenceItemSchema = z.object({
 
 export const StructuredAgentResultSchema = AgentResultSchema.extend({
   evidence: z.array(EvidenceItemSchema).default([]),
+  spoken_summary: z.string().optional(),
 });
 
 export type EvidenceItem = z.infer<typeof EvidenceItemSchema>;
@@ -40,6 +41,7 @@ export interface StructuredAgentResult {
   risks: string[];
   confidence?: number;
   evidence: EvidenceItem[];
+  spoken_summary?: string;
 }
 
 type RawAgentResult = z.input<typeof StructuredAgentResultSchema>;
@@ -72,5 +74,6 @@ export function normalizeAgentResult(
         url: e.url!,
         id: e.id ?? `ev_${i}`,
       })),
+    ...(raw.spoken_summary ? { spoken_summary: raw.spoken_summary } : {}),
   };
 }

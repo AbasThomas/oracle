@@ -1,12 +1,13 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   Param,
   Post,
   Query,
 } from '@nestjs/common';
-import { CreateAnalysisSchema } from '@oracle/contracts';
+import { AnalysisListQuerySchema, CreateAnalysisSchema } from '@oracle/contracts';
 import { CurrentUser, type AuthenticatedUser } from '../auth/decorators';
 import { AnalysesService } from './analyses.service';
 
@@ -21,7 +22,7 @@ export class AnalysesController {
 
   @Get()
   list(@CurrentUser() user: AuthenticatedUser, @Query() query: unknown) {
-    return this.analyses.list(user.id, query as { page?: string; pageSize?: string; status?: string });
+    return this.analyses.list(user.id, AnalysisListQuerySchema.parse(query));
   }
 
   @Get(':id')
@@ -32,6 +33,16 @@ export class AnalysesController {
   @Post(':id/start')
   start(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string) {
     return this.analyses.start(user.id, id);
+  }
+
+  @Post(':id/resume')
+  resume(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string) {
+    return this.analyses.resume(user.id, id);
+  }
+
+  @Delete(':id')
+  remove(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string) {
+    return this.analyses.remove(user.id, id);
   }
 
   @Post(':id/cancel')

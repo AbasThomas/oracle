@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import {
   createSpecialistAgents,
   JudgeAgent,
+  VerdictOutputSchema,
+  normalizeVerdict,
   SimulatorAgent,
   MockProvider,
   NullSearchProvider,
@@ -142,5 +144,31 @@ describe("schema contracts", () => {
 
   it("ScenarioSetSchema enforces 1-5 scenarios", () => {
     assert.ok(!ScenarioSetSchema.safeParse({ scenarios: [] }).success);
+  });
+});
+
+describe("verdict details", () => {
+  const sources = new Map([["F1", { type: "finding" as const, id: "finding-1" }]]);
+  const parse = (extra: object) =>
+    normalizeVerdict(
+      VerdictOutputSchema.parse({ summary: "Wait.", assessment: "Too little is known.", confidence: 0.3, ...extra }),
+      sources
+    );
+
+  it("keeps the Judge's classification and only the sources it was given", () => {
+    const v = parse({
+      classification: "do not proceed",
+      risks: [{ title: "Cash runs out [F1]", severity: "Critical", explanation: "Costs are fixed", refs: ["F1", "F99"] }],
+    });
+    assert.equal(v.detail.classification, "DO_NOT_PROCEED");
+    assert.deepEqual(v.detail.risks[0].sources, [{ type: "finding", id: "finding-1" }]);
+    assert.equal(v.risks[0], "Cash runs out. Costs are fixed.");
+  });
+
+  it("never invents a classification or severity", () => {
+    const v = parse({ classification: "maybe", risks: ["Something could go wrong"] });
+    assert.equal(v.detail.classification, null);
+    assert.equal(v.detail.risks[0].severity, undefined);
+    assert.deepEqual(v.risks, ["Something could go wrong"]);
   });
 });

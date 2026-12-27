@@ -6,7 +6,7 @@ import {
   type EvidenceItem,
 } from "../schemas";
 import { specialistFixture } from "../fixtures";
-import type { AgentInput } from "../types";
+import type { AgentExecutionMeta, AgentInput } from "../types";
 import type { AIProvider, SearchProvider } from "../providers/types";
 
 const QUERY_TEMPLATES = [
@@ -32,7 +32,8 @@ export class ResearcherAgent extends BaseAgent {
     return "";
   }
 
-  override async execute(input: AgentInput) {
+  override async execute(input: AgentInput, meta?: AgentExecutionMeta) {
+    const execMeta = meta ?? {};
     const queries = QUERY_TEMPLATES.map((t) => t(input.decision.title, input.decision.objective));
     const results = await Promise.all(
       queries.map((q) => this.search.search(q, 4).catch(() => []))
@@ -51,6 +52,8 @@ export class ResearcherAgent extends BaseAgent {
         excerpt: r.excerpt,
         sourceType: r.sourceType ?? "web",
       }));
+
+    execMeta.onProgress?.({ kind: "evidence", count: evidence.length });
 
     const evidenceBlock =
       evidence.length > 0
@@ -79,7 +82,10 @@ ${OUTPUT_CONTRACT}`;
 
     const result = normalizeAgentResult(
       await this.provider.generateStructured(prompt, StructuredAgentResultSchema, {
-        model: process.env.MODEL_SPECIALIST,
+        model: execMeta.model ?? process.env.MODEL_SPECIALIST,
+        agentType: "RESEARCHER",
+        executionMeta: execMeta,
+        onFallback: execMeta.onFallback,
         system: this.systemPrompt,
         temperature: 0.3,
         maxTokens: 3072,

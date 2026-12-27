@@ -2,182 +2,201 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useMutation } from "@tanstack/react-query";
-import { motion, AnimatePresence } from "motion/react";
+import { ArrowUp, X } from "lucide-react";
 import { api } from "@/lib/api";
-import { ORACLE_EASE } from "./motion-primitives";
-import type { ChatResponse } from "@/lib/oracle";
-import { ArrowUp, Loader2, X } from "lucide-react";
+import { agentLabel } from "@/lib/narration";
+import type { ChatProposal, ChatResponse } from "@/lib/oracle";
+import { LiveOrb } from "./live-orb";
+import { Modal } from "./modal";
 
 interface ChatDockProps {
   analysisId: string;
   open: boolean;
   onClose: () => void;
-  context?: { view?: string; agentType?: string; scenarioId?: string; scenarioName?: string };
+  context?: { view?: string; agentType?: string; scenarioId?: string; scenarioName?: string; compareIds?: string[] };
   placeholder?: string;
+  /** Starts the message for the person, who can still change it. */
+  draft?: string | null;
+  /** Opens a suggested change so it can be checked and run. */
+  onProposal?: (proposal: ChatProposal) => void;
 }
 
 interface Turn {
   role: "user" | "oracle";
   text: string;
-  suggestions?: string[];
+  proposal?: ChatProposal | null;
 }
 
-/**
- * Clean, on-demand contextual chat drawer.
- * Stays out of the way until opened, keeping the investigation canvas uncluttered.
- */
-export function ChatDock({ analysisId, open, onClose, context, placeholder }: ChatDockProps) {
+const ABOUT: Record<string, string> = {
+  investigate: "Looking at the investigation",
+  findings: "Looking at the findings",
+  debate: "Looking at the debate",
+  verdict: "Looking at the verdict",
+  futures: "Looking at the futures",
+};
+
+const saveKey = (id: string) => `oracle_chat_${id}`;
+
+/** A conversation about this decision. It stays put until the tab is closed. */
+export function ChatDock({ analysisId, open, onClose, context, placeholder, draft, onProposal }: ChatDockProps) {
   const [turns, setTurns] = useState<Turn[]>([]);
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [input, setInput] = useState("");
-  const scrollRef = useRef<HTMLDivElement>(null);
+  const log = useRef<HTMLDivElement>(null);
+  const field = useRef<HTMLTextAreaElement>(null);
 
-  const mutation = useMutation({
-    mutationFn: (message: string) =>
-      api.post<ChatResponse>(`/analyses/${analysisId}/chat`, { message, context }),
-    onSuccess: (res) => {
-      setTurns((t) => [...t, { role: "oracle", text: res.answer, suggestions: res.suggestions }]);
+  useEffect(() => {
+    try {
+      setTurns(JSON.parse(sessionStorage.getItem(saveKey(analysisId)) ?? "[]") as Turn[]);
+    } catch {
+      setTurns([]);
+    }
+  }, [analysisId]);
+  const keep = (next: Turn[]) => {
+    setTurns(next);
+    try {
+      sessionStorage.setItem(saveKey(analysisId), JSON.stringify(next.slice(-40)));
+    } catch {
+      // Private windows can refuse storage. The conversation still works.
+    }
+  };
+
+  useEffect(() => {
+    if (!open) return;
+    if (draft) setInput(draft);
+    field.current?.focus();
+  }, [open, draft]);
+
+  // Grow with the message, up to a point.
+  useEffect(() => {
+    const el = field.current;
+    if (!el) return;
+    el.style.height = "0px";
+    el.style.height = `${Math.min(160, Math.max(48, el.scrollHeight))}px`;
+  }, [input, open]);
+
+  const ask = useMutation({
+    mutationFn: (message: string) => api.post<ChatResponse>(`/analyses/${analysisId}/chat`, { message, context }),
+    onSuccess: (res, message) => {
+      keep([...turns, { role: "user", text: message }, { role: "oracle", text: res.answer, proposal: res.proposal }]);
       setSuggestions(res.suggestions ?? []);
     },
-    onError: () => {
-      setTurns((t) => [
-        ...t,
-        { role: "oracle", text: "Unable to respond right now. Please try again." },
-      ]);
-    },
+    // Nothing typed is ever lost: a question that didn't send goes back in the box.
+    onError: (_, message) => setInput((now) => now || message),
   });
 
   useEffect(() => {
-    scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
-  }, [turns, mutation.isPending]);
+    log.current?.scrollTo({ top: log.current.scrollHeight });
+  }, [turns, ask.isPending, open]);
 
-  const submit = async (text?: string) => {
-    const t = (text ?? input).trim();
-    if (!t || mutation.isPending) return;
+  const send = (text: string) => {
+    const message = text.trim();
+    if (!message || ask.isPending) return;
     setInput("");
-    setTurns((prev) => [...prev, { role: "user", text: t }]);
-    setSuggestions([]);
-    await mutation.mutateAsync(t);
+    ask.mutate(message);
   };
 
-  const contextLabel = context?.agentType
-    ? `Focused on ${context.agentType.replace(/_/g, " ").toLowerCase()}`
-    : context?.view
-      ? `Viewing ${context.view}`
-      : "Investigation context";
+  const about = context?.scenarioName
+    ? `Looking at “${context.scenarioName}”`
+    : context?.agentType
+      ? `Looking at the ${agentLabel(context.agentType)}'s work`
+      : (ABOUT[context?.view ?? ""] ?? "About this decision");
+  const waiting = ask.isPending ? ask.variables : null;
 
   return (
-    <AnimatePresence>
-      {open && (
-        <div className="fixed inset-0 z-50 flex justify-end" role="dialog" aria-modal="true" aria-label="Ask ORACLE">
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.2 }}
-            onClick={onClose}
-            className="absolute inset-0 bg-black/60 backdrop-blur-[2px]"
-          />
-          <motion.aside
-            initial={{ x: "100%" }}
-            animate={{ x: 0 }}
-            exit={{ x: "100%" }}
-            transition={{ duration: 0.3, ease: ORACLE_EASE }}
-            className="relative z-10 flex h-full w-full max-w-md flex-col bg-[#080808] border-l border-white/10"
-          >
-            <div className="flex items-center justify-between px-6 py-5 border-b border-white/[0.06]">
-              <div className="flex items-center gap-3">
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img src="/logo.png" alt="ORACLE" className="h-9 w-9 rounded-xl object-contain" />
-                <div>
-                  <div className="text-[13px] font-medium text-white">Ask ORACLE</div>
-                  <div className="text-[11px] text-white/45 capitalize">{contextLabel}</div>
-                </div>
-              </div>
-              <button
-                onClick={onClose}
-                className="rounded-full p-2 text-white/50 transition hover:bg-white/10 hover:text-white"
-                aria-label="Close chat"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div ref={scrollRef} className="flex-1 space-y-4 overflow-y-auto px-6 py-5">
-              {turns.length === 0 && (
-                <div className="py-10 text-center">
-                  <p className="text-sm text-white/60">
-                    Ask about any finding, challenge the verdict, or explore assumptions.
-                  </p>
-                </div>
-              )}
-
-              {turns.map((t, i) => (
-                <div
-                  key={i}
-                  className={`flex ${t.role === "user" ? "justify-end" : "justify-start"}`}
-                >
-                  <div
-                    className={`max-w-[85%] rounded-2xl px-4 py-3 text-[13px] leading-relaxed ${
-                      t.role === "user"
-                        ? "bg-white text-black"
-                        : "bg-[#121212] text-white/90"
-                    }`}
-                  >
-                    {t.text}
-                  </div>
-                </div>
-              ))}
-
-              {mutation.isPending && (
-                <div className="flex items-center gap-2 text-xs text-white/50">
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  Thinking…
-                </div>
-              )}
-            </div>
-
-            <div className="border-t border-white/[0.06] p-4">
-              {suggestions.length > 0 && (
-                <div className="mb-3 flex flex-wrap gap-1.5">
-                  {suggestions.map((s) => (
-                    <button
-                      key={s}
-                      onClick={() => void submit(s)}
-                      className="rounded-full bg-[#141414] px-3 py-1.5 text-[11px] text-white/75 transition hover:bg-[#1E1E1E] hover:text-white"
-                    >
-                      {s}
-                    </button>
-                  ))}
-                </div>
-              )}
-              <div className="flex items-end gap-2 rounded-2xl bg-[#111111] px-4 py-2.5">
-                <textarea
-                  value={input}
-                  onChange={(e) => setInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && !e.shiftKey) {
-                      e.preventDefault();
-                      void submit();
-                    }
-                  }}
-                  placeholder={placeholder ?? "Ask a follow-up…"}
-                  rows={1}
-                  className="max-h-32 flex-1 resize-none bg-transparent py-1 text-[13px] text-white placeholder:text-white/35 focus:outline-none"
-                />
-                <button
-                  onClick={() => void submit()}
-                  disabled={!input.trim() || mutation.isPending}
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-white text-black transition hover:opacity-90 disabled:opacity-30"
-                  aria-label="Send"
-                >
-                  <ArrowUp className="h-4 w-4" />
-                </button>
-              </div>
-            </div>
-          </motion.aside>
+    <Modal side open={open} onClose={onClose} label="Ask ORACLE">
+      <header className="flex h-[72px] shrink-0 items-center gap-4 border-b border-border px-5 lg:px-6">
+        {open && <LiveOrb agent="ORACLE" state={ask.isPending ? "thinking" : "idle"} speaking={false} size={40} />}
+        <div className="min-w-0 flex-1">
+          <h2 className="text-base font-medium leading-tight">Ask ORACLE</h2>
+          <p className="truncate text-sm text-secondary">{about}</p>
         </div>
-      )}
-    </AnimatePresence>
+        <button type="button" onClick={onClose} aria-label="Close" className="-mr-3 flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-secondary transition-colors hover:text-foreground">
+          <X className="h-5 w-5" />
+        </button>
+      </header>
+
+      <div ref={log} role="log" aria-label="Conversation" className="min-h-0 flex-1 space-y-6 overflow-y-auto px-5 py-6 lg:px-6">
+        {turns.length === 0 && !waiting && (
+          <p className="text-base leading-relaxed text-secondary">
+            Ask about any finding, push back on the verdict, or wonder out loud what would happen if something changed.
+          </p>
+        )}
+        {turns.map((t, i) =>
+          t.role === "user" ? (
+            <Asked key={i}>{t.text}</Asked>
+          ) : (
+            <div key={i}>
+              <p className="whitespace-pre-line text-base leading-relaxed">{t.text}</p>
+              {t.proposal && onProposal && (
+                <div className="mt-4 border-l border-border-strong pl-4">
+                  <p className="font-medium">{t.proposal.name}</p>
+                  <p className="mt-1 text-secondary">{t.proposal.change}</p>
+                  <button type="button" onClick={() => onProposal({ ...t.proposal! })} className="btn btn-primary btn-sm mt-3">
+                    Set this up to run
+                  </button>
+                </div>
+              )}
+            </div>
+          )
+        )}
+        {waiting && (
+          <>
+            <Asked>{waiting}</Asked>
+            <p role="status" className="text-base text-secondary">
+              ORACLE is thinking about it
+            </p>
+          </>
+        )}
+      </div>
+
+      <div className="shrink-0 border-t border-border px-5 pb-5 pt-4 lg:px-6">
+        {suggestions.length > 0 && !waiting && (
+          <ul className="mb-3">
+            {suggestions.map((s) => (
+              <li key={s}>
+                <button type="button" onClick={() => send(s)} className="min-h-[44px] w-full py-2 text-left text-[15px] text-secondary transition-colors hover:text-foreground">
+                  {s}
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        <p role="alert" className={ask.isError ? "mb-3 text-[15px]" : ""}>
+          {ask.isError ? "That didn't send. Your question is still below." : ""}
+        </p>
+        <form
+          className="flex items-end gap-3"
+          onSubmit={(e) => {
+            e.preventDefault();
+            send(input);
+          }}
+        >
+          <textarea
+            ref={field}
+            value={input}
+            rows={1}
+            maxLength={1800}
+            aria-label="Your question"
+            placeholder={placeholder ?? "Ask a follow-up…"}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                send(input);
+              }
+            }}
+            className="field-line resize-none !text-base leading-6 [padding-block:11px]"
+          />
+          <button type="submit" aria-label="Send" disabled={!input.trim() || ask.isPending} className="btn-primary flex h-12 w-12 shrink-0 items-center justify-center rounded-full transition-colors">
+            <ArrowUp className="h-5 w-5" />
+          </button>
+        </form>
+      </div>
+    </Modal>
   );
+}
+
+function Asked({ children }: { children: React.ReactNode }) {
+  return <p className="ml-auto w-fit max-w-[88%] rounded-2xl rounded-br-md bg-surface-hover px-4 py-3 text-base leading-relaxed">{children}</p>;
 }

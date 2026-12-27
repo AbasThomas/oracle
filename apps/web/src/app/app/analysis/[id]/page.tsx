@@ -1,104 +1,156 @@
 "use client";
 
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { useParams } from "next/navigation";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useParams, usePathname, useSearchParams } from "next/navigation";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { motion, AnimatePresence } from "motion/react";
+import { ArrowLeft, Check } from "lucide-react";
+import { ANALYSIS_LIST_KEY } from "@/lib/analysis-list";
 import { api, ApiError } from "@/lib/api";
-
-
+import { useAuth } from "@/lib/auth";
+import {
+  INVESTIGATORS,
+  buildActivity,
+  buildDebateScript,
+  buildInvestigationScript,
+  composeInvestigationSummary,
+  debateUtterances,
+  investigationFinished,
+} from "@/lib/narration";
 import {
   AGENT_META,
-  STAGE_LABELS,
   TERMINAL,
-  useAnalysisFeed,
+  displayDecisionTitle,
+  useAnalysisEvents,
   type Analysis,
+  type ChatProposal,
   type DebateMessage,
+  type Evidence,
   type Finding,
+  type LoggedEvent,
+  type Scenario,
   type Verdict,
 } from "@/lib/oracle";
-import { AgentNetwork } from "@/components/oracle/agent-network";
-import { InvestigateRail } from "@/components/oracle/investigate-rail";
-import { AgentGlyph } from "@/components/oracle/agent-glyph";
-import { FindingsView } from "@/components/oracle/findings-view";
-import { DebateView } from "@/components/oracle/debate-view";
-import { VerdictView } from "@/components/oracle/verdict-view";
-import { FuturesView } from "@/components/oracle/futures-view";
+import { signInFrom } from "@/lib/pending-decision";
+import { buildVerdictReport, verdictUtterances } from "@/lib/verdict";
+import { useVoiceSession } from "@/lib/voice-session";
+import { AgentNetwork, type Courier } from "@/components/oracle/agent-network";
+import { AgentOrb } from "@/components/oracle/agent-orb";
 import { ChatDock } from "@/components/oracle/chat-dock";
+import { DebateView } from "@/components/oracle/debate-view";
+import { FindingsView } from "@/components/oracle/findings-view";
+import { FuturesView, type FutureContext, type FutureDraft } from "@/components/oracle/futures-view";
+import { InvestigateRail, type Inspecting } from "@/components/oracle/investigate-rail";
+import { Confirm } from "@/components/oracle/modal";
 import { ORACLE_EASE } from "@/components/oracle/motion-primitives";
-import { ArrowLeft, ArrowRight, Ban, Check, MessageSquare } from "lucide-react";
+import { VerdictView } from "@/components/oracle/verdict-view";
+import { VoiceBar } from "@/components/oracle/voice-bar";
+import styles from "@/components/oracle/analysis.module.css";
 
 type Step = "investigate" | "debate" | "verdict" | "futures" | "findings";
 
-const FLOW_STEPS: { key: Exclude<Step, "findings">; num: string; label: string }[] = [
-  { key: "investigate", num: "01", label: "Investigate" },
-  { key: "debate", num: "02", label: "Debate" },
-  { key: "verdict", num: "03", label: "Verdict" },
-  { key: "futures", num: "04", label: "Futures" },
+const FLOW_STEPS: { key: Exclude<Step, "findings">; label: string }[] = [
+  { key: "investigate", label: "Investigate" },
+  { key: "debate", label: "Debate" },
+  { key: "verdict", label: "Verdict" },
+  { key: "futures", label: "Futures" },
 ];
+
+const STEPS: string[] = ["investigate", "findings", "debate", "verdict", "futures"] satisfies Step[];
+
+/** Every stage has its own address, so refresh and the back button keep your place. */
+function goTo(step: Step, how: "push" | "replace" = "push") {
+  const url = new URL(window.location.href);
+  url.searchParams.set("view", step);
+  if (step !== "futures") url.searchParams.delete("future");
+  if (url.href === window.location.href) return;
+  if (how === "push") window.history.pushState(null, "", url);
+  else window.history.replaceState(null, "", url);
+}
+
+/** By now the server would treat an unfinished analysis as abandoned (one agent's time limit and a minute). */
+const QUIET_MS = 4.5 * 60_000;
+
+/** Everything saved about an analysis, by the name its query goes under. */
+const RESULTS = ["analysis", "findings", "debate", "verdict", "scenarios", "evidence"];
+
+/** Which saved results an event makes out of date. */
+function staleAfter(event: LoggedEvent): string[] {
+  if (/^(agent|finding|research)\./.test(event.type)) return ["analysis", "findings"];
+  if (event.type.startsWith("debate.")) return ["analysis", "debate"];
+  if (event.type === "verdict.completed") return ["analysis", "verdict", "debate"];
+  if (/^(scenario|simulation)\./.test(event.type)) return ["analysis", "scenarios"];
+  return ["analysis"];
+}
 
 export default function AnalysisPage() {
   const { id } = useParams<{ id: string }>();
   const queryClient = useQueryClient();
-  const [stepOverride, setStepOverride] = useState<Step | null>(null);
-  const [selectedAgent, setSelectedAgent] = useState<string | null>(null);
+  const { user, loading: signingIn } = useAuth();
+  const pathname = usePathname();
+  const params = useSearchParams();
+  const view = params.get("view");
+  const [run, setRun] = useState(0);
+  const [stopping, setStopping] = useState(false);
+  const [inspecting, setInspecting] = useState<Inspecting | null>(null);
   const [chatOpen, setChatOpen] = useState(false);
+  const [chatDraft, setChatDraft] = useState<string | null>(null);
+  const [proposal, setProposal] = useState<ChatProposal | null>(null);
+  const [futureContext, setFutureContext] = useState<FutureContext>({});
+  const [futureDraft, setFutureDraft] = useState<FutureDraft | null>(null);
+  const [courier, setCourier] = useState<Courier | null>(null);
 
-  const invalidate = useCallback(
-    (keys: string[]) => {
-      for (const k of keys) void queryClient.invalidateQueries({ queryKey: [k, id] });
-    },
-    [queryClient, id]
-  );
+  // The orb depends on the browser's motion setting, so it can't be pre-rendered.
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => setMounted(true), []);
+
+  const voice = useVoiceSession();
+  const { sync, setStage } = voice;
 
   const onEvent = useCallback(
-    (event: { type: string }) => {
-      switch (event.type) {
-        case "agent.started":
-        case "agent.completed":
-        case "agent.failed":
-        case "research.completed":
-        case "finding.created":
-          invalidate(["analysis", "findings"]);
-          break;
-        case "debate.started":
-        case "debate.message":
-        case "debate.completed":
-          invalidate(["analysis", "debate"]);
-          break;
-        case "verdict.completed":
-          invalidate(["analysis", "verdict"]);
-          break;
-        case "scenario.created":
-        case "simulation.completed":
-          invalidate(["analysis", "scenarios"]);
-          break;
-        default:
-          invalidate(["analysis"]);
+    (event: LoggedEvent) => {
+      for (const key of staleAfter(event)) void queryClient.invalidateQueries({ queryKey: [key, id] });
+      const agent = typeof event.data?.agent === "string" ? event.data.agent.toUpperCase() : null;
+      if (!agent) return;
+      if (event.type === "agent.started") {
+        setCourier({ key: `${event.id}-out`, agent, toAgent: true });
+      } else if (event.type === "finding.created" || event.type === "agent.completed") {
+        setCourier({ key: `${event.id}-in`, agent, toAgent: false });
       }
     },
-    [invalidate]
+    [id, queryClient]
   );
 
-  const { feed, connected } = useAnalysisFeed(id, true, onEvent);
+  const reload = useCallback(() => {
+    for (const key of RESULTS) void queryClient.invalidateQueries({ queryKey: [key, id] });
+    void queryClient.invalidateQueries({ queryKey: ANALYSIS_LIST_KEY });
+  }, [id, queryClient]);
 
-  const { data: analysis, isLoading, error } = useQuery({
+  const { events, connected } = useAnalysisEvents(id, onEvent, reload, run);
+
+  const { data: analysis, isPending, error, refetch } = useQuery({
     queryKey: ["analysis", id],
     queryFn: () => api.get<Analysis>(`/analyses/${id}`),
     refetchInterval: (q) => {
       const s = q.state.data?.status;
-      return s && TERMINAL.includes(s) ? false : 4000;
+      return !s || TERMINAL.includes(s) ? false : 4000;
     },
   });
+
+  // Live events normally trigger these. If the connection drops, poll instead.
+  const analysisActive = !!analysis && !TERMINAL.includes(analysis.status);
+  const fallbackPoll = analysisActive && !connected ? 5000 : (false as const);
 
   const { data: findings } = useQuery({
     queryKey: ["findings", id],
     queryFn: () => api.get<Finding[]>(`/analyses/${id}/findings`),
+    refetchInterval: fallbackPoll,
   });
   const { data: debate } = useQuery({
     queryKey: ["debate", id],
     queryFn: () => api.get<DebateMessage[]>(`/analyses/${id}/debate`),
+    refetchInterval: fallbackPoll,
   });
   const { data: verdict, error: verdictError } = useQuery({
     queryKey: ["verdict", id],
@@ -107,7 +159,13 @@ export default function AnalysisPage() {
   });
   const { data: scenarios } = useQuery({
     queryKey: ["scenarios", id],
-    queryFn: () => api.get<unknown[]>(`/analyses/${id}/scenarios`),
+    queryFn: () => api.get<Scenario[]>(`/analyses/${id}/scenarios`),
+  });
+
+  const { data: evidence } = useQuery({
+    queryKey: ["evidence", id],
+    queryFn: () => api.get<Evidence[]>(`/analyses/${id}/evidence`),
+    enabled: !!verdict,
   });
 
   const executions = useMemo(() => analysis?.agentExecutions ?? [], [analysis?.agentExecutions]);
@@ -122,171 +180,289 @@ export default function AnalysisPage() {
     return map;
   }, [findings, executions]);
 
-  const analysisActive = !!analysis && !TERMINAL.includes(analysis.status);
-  const defaultStep: Step = analysis?.status === "COMPLETED" ? "verdict" : "investigate";
-  const step = stepOverride ?? defaultStep;
+  // Where to land is decided once, when the page opens. An analysis finishing in
+  // the background must not pull anyone out of the investigation or the debate.
+  const landing = useRef<Step | null>(null);
+  if (analysis && !landing.current) {
+    landing.current = analysis.status !== "COMPLETED" ? "investigate" : params.has("future") ? "futures" : "verdict";
+  }
+  const step: Step = view && STEPS.includes(view) ? (view as Step) : (landing.current ?? "investigate");
+  const landed = !!analysis;
+  useEffect(() => {
+    if (landed && landing.current && !new URL(window.location.href).searchParams.has("view")) goTo(landing.current, "replace");
+  }, [landed]);
 
-  const cancel = async () => {
-    await api.post(`/analyses/${id}/cancel`);
-    void queryClient.invalidateQueries({ queryKey: ["analysis", id] });
+  const title = analysis ? displayDecisionTitle(analysis.decision.title) : null;
+  // The router can put the page's default title back whenever the address changes.
+  useEffect(() => {
+    if (title && !document.title.startsWith(title)) document.title = `${title} | ORACLE`;
+  });
+
+  // Stage completion & access control (backed by persisted backend state)
+  const hasDebate = (debate?.length ?? 0) > 0;
+  const investigationDone =
+    investigationFinished(executions) || hasDebate || !!verdict || analysis?.status === "COMPLETED";
+
+  const debateDone =
+    (debate?.length ?? 0) > 0 &&
+    (!analysisActive ||
+      !!verdict ||
+      analysis?.currentStage === "verdict" ||
+      analysis?.currentStage === "scenarios" ||
+      analysis?.currentStage === "simulation" ||
+      analysis?.currentStage === "complete");
+
+  const verdictDone = !!verdict;
+
+  const stepUnlocked: Record<Exclude<Step, "findings">, boolean> = {
+    investigate: true,
+    debate: investigationDone || (debate?.length ?? 0) > 0,
+    verdict: debateDone || !!verdict,
+    futures: verdictDone || (scenarios?.length ?? 0) > 0,
   };
 
-  if (isLoading) {
-    return (
-      <div className="flex h-screen flex-col items-center justify-center gap-4 bg-black text-white">
-        {/* eslint-disable-next-line @next/next/no-img-element */}
-        <img src="/logo.png" alt="ORACLE" className="h-24 w-24 rounded-3xl object-contain" />
-        <span className="text-xs tracking-[0.18em] text-white/50 uppercase">
-          Loading investigation
-        </span>
-      </div>
-    );
-  }
+  // ── What there is to say ─────────────────────────────────────────────────
 
-  if (error || !analysis) {
+  const activity = useMemo(
+    () => buildActivity(events, executions, findings ?? []),
+    [events, executions, findings]
+  );
+  const findingTotal = findings?.length ?? 0;
+  const summary = useMemo(
+    () => (investigationDone && executions.length > 0 ? composeInvestigationSummary(findings ?? [], executions) : null),
+    [investigationDone, findings, executions]
+  );
+  const investigationScript = useMemo(
+    () => buildInvestigationScript(activity, findings ?? [], summary),
+    [activity, findings, summary]
+  );
+
+  const debateLive = analysisActive && !debateDone;
+  const debateScript = useMemo(
+    () => buildDebateScript(debate ?? [], findings ?? [], { live: debateLive, complete: debateDone }),
+    [debate, findings, debateLive, debateDone]
+  );
+  const debateLines = useMemo(() => debateUtterances(debateScript.lines), [debateScript]);
+
+  const verdictReport = useMemo(
+    () => (verdict ? buildVerdictReport(verdict, executions, findings ?? [], debate ?? [], evidence ?? []) : null),
+    [verdict, executions, findings, debate, evidence]
+  );
+  // The report quotes the investigation and debate, so it waits for all of them.
+  const verdictReady = !!verdictReport && !!findings && !!debate && !!evidence;
+  const verdictLines = useMemo(
+    () => (verdictReport && verdictReady ? verdictUtterances(verdictReport) : []),
+    [verdictReport, verdictReady]
+  );
+
+  // Each stage has its own script. Changing stage stops the previous one.
+  useEffect(() => {
+    if (!analysis) return;
+    if (step === "investigate" || step === "findings") {
+      setStage("INVESTIGATION");
+      sync(investigationScript, "INVESTIGATION");
+    } else if (step === "debate") {
+      setStage("DEBATE");
+      sync(debateLines, "DEBATE");
+    } else if (step === "verdict") {
+      setStage("VERDICT");
+      sync(verdictLines, "VERDICT");
+    } else {
+      setStage("PREDICTIONS");
+    }
+  }, [analysis, step, investigationScript, debateLines, verdictLines, setStage, sync]);
+
+  const goToStep = useCallback((target: Step) => {
+    setFutureDraft(null);
+    goTo(target);
+  }, []);
+
+  const stop = useMutation({
+    mutationFn: () => api.post(`/analyses/${id}/cancel`),
+    onSuccess: () => {
+      setStopping(false);
+      reload();
+    },
+    onError: (e) => {
+      // It finished while the question was on screen.
+      if (!(e instanceof ApiError && e.status === 409)) return;
+      setStopping(false);
+      reload();
+    },
+  });
+  const resume = useMutation({
+    mutationFn: () => api.post(`/analyses/${id}/resume`),
+    onSuccess: () => {
+      setRun((n) => n + 1);
+      reload();
+    },
+  });
+
+  // Nothing heard for a long while: the server may have been restarted part-way.
+  const [quiet, setQuiet] = useState(false);
+  const lastEvent = events[events.length - 1]?.timestamp ?? analysis?.startedAt;
+  useEffect(() => {
+    setQuiet(false);
+    if (!analysisActive || !lastEvent) return;
+    const timer = setTimeout(() => setQuiet(true), Math.max(0, new Date(lastEvent).getTime() + QUIET_MS - Date.now()));
+    return () => clearTimeout(timer);
+  }, [analysisActive, lastEvent]);
+
+  if (!analysis) {
+    const status = error instanceof ApiError ? error.status : null;
+    const signedOut = !signingIn && !user;
+    const waiting = !signedOut && (isPending || signingIn || status === 0);
     return (
-      <div className="flex h-screen flex-col items-center justify-center gap-5 bg-black text-white">
-        <p className="text-sm text-white/60">Investigation not found.</p>
-        <Link
-          href="/"
-          className="rounded-full bg-white px-5 py-2 text-xs font-medium text-black transition hover:opacity-90"
-        >
-          Start a new decision
-        </Link>
+      <div className={`${styles.shell} flex h-svh flex-col bg-background`}>
+        <header className="flex h-[72px] shrink-0 items-center px-5 lg:px-11">
+          <Link href="/app" className="wordmark">
+            ORACLE
+          </Link>
+        </header>
+        <main className="flex flex-1 flex-col items-center justify-center px-5 pb-20 text-center">
+          <div className="h-[120px]">
+            {mounted && <AgentOrb agentType="ORACLE" state={waiting ? "thinking" : "idle"} size={120} />}
+          </div>
+          {waiting ? (
+            <p role="status" className="mt-6 text-base text-secondary">
+              Opening the investigation
+            </p>
+          ) : (
+            <>
+              <h1 className={`${styles.title} mt-8 text-3xl`}>
+                {signedOut ? "Sign in to open this investigation" : status === 404 ? "There's no investigation here" : "This investigation couldn't be opened"}
+              </h1>
+              <p className="mt-3 max-w-md text-base text-secondary">
+                {signedOut
+                  ? "You come straight back here afterwards."
+                  : status === 404
+                    ? "It may have been deleted, or it belongs to another account."
+                    : "It's saved. This is only a problem loading it."}
+              </p>
+              <div className="mt-8 flex flex-wrap justify-center gap-3">
+                {signedOut ? (
+                  <Link href={signInFrom(`${pathname}${view && STEPS.includes(view) ? `?view=${view}` : ""}`)} className="btn btn-primary">
+                    Sign in
+                  </Link>
+                ) : (
+                  <>
+                    {status !== 404 && (
+                      <button type="button" onClick={() => void refetch()} className="btn btn-primary">
+                        Try again
+                      </button>
+                    )}
+                    <Link href="/app/history" className={`btn ${status === 404 ? "btn-primary" : "btn-secondary"}`}>
+                      See your history
+                    </Link>
+                  </>
+                )}
+              </div>
+            </>
+          )}
+        </main>
       </div>
     );
   }
 
   const verdictMissing = verdictError instanceof ApiError && verdictError.status === 404;
-  const stageLabel =
-    STAGE_LABELS[analysis.currentStage ?? ""] ?? analysis.currentStage ?? analysis.status;
 
-  const stepReady = {
-    investigate: true,
-    debate: (debate?.length ?? 0) > 0 || !analysisActive,
-    verdict: !!verdict || !analysisActive,
-    futures: (scenarios?.length ?? 0) > 0 || !analysisActive,
-  };
+  const doneCount = INVESTIGATORS.filter((a) =>
+    executions.some((e) => e.agentType === a && ["COMPLETED", "FAILED", "SKIPPED"].includes(e.status))
+  ).length;
+  const working = executions.find((e) => e.status === "RUNNING" && (INVESTIGATORS as readonly string[]).includes(e.agentType));
+  const stopped =
+    !investigationDone && !analysisActive
+      ? analysis.status === "CANCELLED"
+        ? "It ended before every specialist had finished. What they found so far is below."
+        : "Something went wrong before every specialist had finished. What they found so far is below."
+      : null;
+  const heading = investigationDone
+    ? "Ready for debate"
+    : stopped
+      ? "Stopped"
+      : working
+        ? `${AGENT_META[working.agentType].label} is working`
+        : "Briefing the specialists";
+  const detail = `${doneCount} of ${INVESTIGATORS.length} specialists finished`;
 
-  const nextAction = (() => {
-    if (verdict) return { label: "Read verdict", target: "verdict" as Step };
-    if ((debate?.length ?? 0) > 0) return { label: "View debate", target: "debate" as Step };
-    if ((findings?.length ?? 0) > 0) return { label: "Review all findings", target: "findings" as Step };
-    return null;
-  })();
+  const halted = analysis.status === "CANCELLED" || analysis.status === "FAILED";
+  const interrupted = halted
+    ? analysis.status === "CANCELLED"
+      ? { text: "You stopped this investigation.", action: "Carry on" }
+      : { text: "This investigation couldn't finish.", action: "Try again" }
+    : verdictMissing && !analysisActive
+      ? { text: "The Judge couldn't finish.", action: "Ask the Judge again" }
+      : quiet
+        ? { text: "Nothing has happened for a while.", action: "Pick it up again" }
+        : null;
 
-  const latestEvent = feed.length > 0 ? feed[feed.length - 1] : null;
+  const speaking = voice.state.isPlaying ? voice.state.currentAgentType : null;
 
   return (
-    <div className="relative flex h-screen flex-col overflow-hidden bg-black text-white">
-      {/* Clean, uncluttered top bar */}
-      <header className="relative z-20 flex h-16 shrink-0 items-center justify-between bg-black px-5 sm:px-8">
-        <div className="flex min-w-0 items-center gap-4">
-          <Link
-            href="/"
-            className="flex shrink-0 items-center gap-2 text-[13px] text-white/55 transition-colors hover:text-white"
-            title="New decision"
-          >
-            <ArrowLeft className="h-4 w-4" />
-            <span className="hidden sm:inline">New</span>
+    <div className={`${styles.shell} relative flex h-svh flex-col overflow-hidden bg-background text-white`}>
+      <header className="relative z-20 flex h-[72px] shrink-0 items-center justify-between gap-4 px-5 lg:px-11">
+        <div className="flex min-w-0 flex-1 items-center gap-6">
+          <Link href="/app" className="wordmark">
+            ORACLE
           </Link>
-          <span className="h-3.5 w-px bg-white/15" />
-          <h1 className="max-w-[34vw] truncate text-[14px] font-medium text-white sm:max-w-xs lg:max-w-sm">
-            {analysis.decision.title}
+          <h1 title={title ?? undefined} className="sr-only min-w-0 text-[15px] text-secondary lg:not-sr-only lg:!truncate">
+            {title}
           </h1>
         </div>
 
-        {/* Clear 4-step user journey */}
-        <nav
-          aria-label="Investigation journey"
-          className="hidden items-center gap-1 rounded-full bg-[#101010] p-1 md:flex"
-        >
-          {FLOW_STEPS.map((s) => {
-            const active = step === s.key || (step === "findings" && s.key === "investigate");
-            const done =
-              (s.key === "investigate" && ((findings?.length ?? 0) > 0 || !analysisActive)) ||
-              (s.key === "debate" && (debate?.length ?? 0) > 0) ||
-              (s.key === "verdict" && !!verdict) ||
-              (s.key === "futures" && (scenarios?.length ?? 0) > 0);
+        <StepNav
+          className="hidden md:flex"
+          step={step}
+          unlocked={stepUnlocked}
+          done={{
+            investigate: investigationDone,
+            debate: debateDone,
+            verdict: verdictDone,
+            futures: (scenarios?.length ?? 0) > 0,
+          }}
+          onGo={goToStep}
+        />
 
-            return (
-              <button
-                key={s.key}
-                onClick={() => setStepOverride(s.key)}
-                className={`relative flex items-center gap-2 rounded-full px-4 py-1.5 text-[12px] font-medium transition-colors ${
-                  active ? "text-black" : "text-white/55 hover:text-white"
-                }`}
-              >
-                {active && (
-                  <motion.span
-                    layoutId="oracle-step-pill"
-                    transition={{ duration: 0.24, ease: ORACLE_EASE }}
-                    className="absolute inset-0 rounded-full bg-white"
-                  />
-                )}
-                <span className="relative z-10 flex items-center gap-1.5">
-                  <span className="font-mono text-[10px] opacity-60">{s.num}</span>
-                  <span>{s.label}</span>
-                  {done && !active && <Check className="h-3 w-3 text-white/60" />}
-                </span>
-              </button>
-            );
-          })}
-        </nav>
-
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-1 items-center justify-end gap-2">
           {analysisActive && (
             <button
-              onClick={cancel}
-              className="inline-flex items-center gap-1.5 rounded-full bg-[#141414] px-3.5 py-1.5 text-[12px] text-white/75 transition hover:bg-[#1E1E1E] hover:text-white"
+              type="button"
+              onClick={() => {
+                stop.reset();
+                setStopping(true);
+              }}
+              className="min-h-[44px] rounded-full px-3 text-[15px] text-secondary transition-colors hover:text-foreground"
             >
-              <Ban className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Stop</span>
+              Stop
             </button>
           )}
           <button
+            type="button"
             onClick={() => setChatOpen(true)}
-            className="inline-flex items-center gap-2 rounded-full bg-white px-4 py-1.5 text-[12px] font-medium text-black transition hover:opacity-90"
+            className="btn btn-secondary btn-sm shrink-0"
           >
-            <MessageSquare className="h-3.5 w-3.5" />
-            <span>Ask ORACLE</span>
+            Ask ORACLE
           </button>
         </div>
       </header>
+      <StepNav
+        className="flex justify-between px-3 md:hidden"
+        step={step}
+        unlocked={stepUnlocked}
+        onGo={goToStep}
+      />
 
-      {/* Mobile step bar */}
-      <div className="flex items-center justify-center gap-1 border-b border-white/[0.06] bg-black px-4 py-2 md:hidden">
-        {FLOW_STEPS.map((s) => {
-          const active = step === s.key || (step === "findings" && s.key === "investigate");
-          return (
-            <button
-              key={s.key}
-              onClick={() => setStepOverride(s.key)}
-              className={`rounded-full px-3 py-1 text-[11px] font-medium transition ${
-                active ? "bg-white text-black" : "text-white/55"
-              }`}
-            >
-              {s.label}
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Subtle 2px progress bar with live leading pulse when active */}
-      <div className="relative h-[2px] w-full overflow-hidden bg-white/[0.06]">
-        <motion.div
-          className="relative h-full bg-white"
-          animate={{ width: `${analysis.progress}%` }}
-          transition={{ duration: 0.7, ease: ORACLE_EASE }}
-        >
-          {analysisActive && (
-            <span className="absolute right-0 top-1/2 h-2 w-8 -translate-y-1/2 rounded-full bg-white/80 blur-[3px]" />
-          )}
-        </motion.div>
-      </div>
+      {interrupted && (
+        <div role="status" className="flex shrink-0 flex-wrap items-center justify-center gap-x-4 gap-y-1 border-t border-border bg-surface px-5 py-2 text-base lg:px-11">
+          <span>{resume.isError ? "That didn't work. Check your connection and try once more." : interrupted.text}</span>
+          <button type="button" onClick={() => resume.mutate()} disabled={resume.isPending} className="link min-h-[44px] font-medium disabled:opacity-60">
+            {resume.isPending ? "Picking it up" : interrupted.action}
+          </button>
+        </div>
+      )}
 
       {/* Main workspace */}
-      <div className="relative min-h-0 flex-1">
+      <div className="relative min-h-0 flex-1 border-t border-border">
         <AnimatePresence mode="wait">
           {step === "investigate" && (
             <motion.div
@@ -295,46 +471,31 @@ export default function AnalysisPage() {
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
               transition={{ duration: 0.25, ease: ORACLE_EASE }}
-              className="grid h-full lg:grid-cols-[1fr_380px]"
+              className="h-full overflow-y-auto lg:grid lg:grid-cols-[minmax(0,1fr)_400px] lg:overflow-hidden"
             >
-              {/* Left: Live Agent Network Canvas */}
-              <div className="relative h-full min-h-[380px] bg-black">
-                <AgentNetwork
-                  executions={executions}
-                  analysisActive={analysisActive}
-                  findingsByAgent={findingsByAgent}
-                  debateMessages={debate ?? []}
-                  debateActive={
-                    analysis.currentStage === "debate" || analysis.currentStage === "DEBATING"
-                  }
-                  verdictStage={analysis.currentStage === "verdict"}
-                  selectedAgent={selectedAgent}
-                  onSelectAgent={setSelectedAgent}
-                  stageLabel={stageLabel}
-                  progress={analysis.progress}
-                  connected={connected}
-                  latestEvent={latestEvent}
-                />
-              </div>
-
-              {/* Right: Live Investigation Rail */}
-              <InvestigateRail
-                analysis={analysis}
-                analysisActive={analysisActive}
-                stageLabel={stageLabel}
-                connected={connected}
+              <AgentNetwork
                 executions={executions}
-                findings={findings ?? []}
+                activity={activity}
                 findingsByAgent={findingsByAgent}
-                feed={feed}
-                selectedAgent={selectedAgent}
-                onSelectAgent={setSelectedAgent}
-                nextAction={
-                  nextAction
-                    ? { label: nextAction.label, onClick: () => setStepOverride(nextAction.target) }
-                    : null
-                }
-                onBrowseFindings={() => setStepOverride("findings")}
+                speaking={speaking}
+                spokenText={voice.state.currentUtterance?.rawText ?? null}
+                selected={inspecting?.agent ?? null}
+                onSelect={(agent) => setInspecting((now) => (now?.agent === agent ? null : { agent }))}
+                courier={courier}
+                heading={heading}
+                detail={detail}
+              />
+              <InvestigateRail
+                activity={activity}
+                findings={findings ?? []}
+                executions={executions}
+                inspecting={inspecting}
+                onInspect={setInspecting}
+                onAllFindings={() => goToStep("findings")}
+                speaking={speaking}
+                summary={summary}
+                stopped={stopped}
+                onProceed={investigationDone && findingTotal > 0 ? () => goToStep("debate") : null}
               />
             </motion.div>
           )}
@@ -346,20 +507,18 @@ export default function AnalysisPage() {
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0 }}
               transition={{ duration: 0.25, ease: ORACLE_EASE }}
-              className="h-full overflow-y-auto bg-black"
+              className="h-full overflow-y-auto"
             >
-              <div className="mx-auto max-w-5xl px-6 py-10">
+              <div className="mx-auto max-w-4xl px-5 py-12">
                 <button
-                  onClick={() => setStepOverride("investigate")}
-                  className="mb-6 inline-flex items-center gap-1.5 text-[12px] text-white/55 transition hover:text-white"
+                  type="button"
+                  onClick={() => goToStep("investigate")}
+                  className="mb-6 inline-flex min-h-[44px] items-center gap-2 text-base text-secondary transition-colors hover:text-foreground"
                 >
-                  <ArrowLeft className="h-3.5 w-3.5" />
+                  <ArrowLeft className="h-4 w-4" />
                   Back to investigation
                 </button>
-                <h2 className="mb-2 font-serif text-4xl text-white">All findings</h2>
-                <p className="mb-8 max-w-xl text-sm text-white/55">
-                  Claims, assumptions, and linked evidence published by the specialist network.
-                </p>
+                <h2 className="mb-8 text-[clamp(32px,4vw,48px)] font-light leading-tight tracking-[-0.03em]">All findings</h2>
                 <FindingsView
                   findings={findings ?? []}
                   executions={executions}
@@ -376,53 +535,86 @@ export default function AnalysisPage() {
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
               transition={{ duration: 0.25, ease: ORACLE_EASE }}
-              className="h-full overflow-hidden bg-black"
+              className="h-full overflow-hidden"
             >
-              <DebateView
-                analysisId={id}
-                decisionTitle={analysis.decision.title}
-                messages={debate ?? []}
-                findings={findings ?? []}
-                executions={executions}
-                analysisActive={analysisActive}
-                debateActive={
-                  analysis.currentStage === "debate" || analysis.currentStage === "DEBATING"
-                }
-                verdictReady={stepReady.verdict}
-                onRevealVerdict={() => setStepOverride("verdict")}
-              />
+              {!stepUnlocked.debate ? (
+                <div className="mx-auto flex h-full max-w-md flex-col items-center justify-center px-6 text-center">
+                  <AgentOrb agentType="ORACLE" state={analysisActive ? "thinking" : "idle"} size={120} />
+                  <h2 className={`${styles.title} mt-8 text-2xl`}>The table isn&apos;t set yet</h2>
+                  <p className="mt-3 text-base text-secondary">
+                    {analysisActive
+                      ? "The debate opens when all five specialists have finished investigating."
+                      : "This analysis ended before the specialists had enough to debate."}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => goToStep("investigate")}
+                    className="btn btn-primary mt-6"
+                  >
+                    Back to the investigation
+                  </button>
+                </div>
+              ) : (
+                <DebateView
+                  analysisId={id}
+                  script={debateScript}
+                  findings={findings ?? []}
+                  live={debateLive}
+                  complete={debateDone}
+                  voice={voice}
+                  onProceed={() => goToStep("verdict")}
+                />
+              )}
             </motion.div>
           )}
 
           {step === "verdict" && (
             <motion.div
               key="step-verdict"
-              initial={{ opacity: 0, y: 8 }}
-              animate={{ opacity: 1, y: 0 }}
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
               transition={{ duration: 0.25, ease: ORACLE_EASE }}
-              className="h-full overflow-y-auto bg-black px-6"
+              className="h-full overflow-hidden"
             >
-              {verdict ? (
+              {!stepUnlocked.verdict ? (
+                <JudgeWaiting
+                  title="The Judge hasn't sat yet"
+                  action={{
+                    label: stepUnlocked.debate ? "Go to the debate" : "Back to the investigation",
+                    onClick: () => goToStep(stepUnlocked.debate ? "debate" : "investigate"),
+                  }}
+                >
+                  {analysisActive
+                    ? "There is no verdict until the specialists have finished arguing it out."
+                    : "This analysis ended before there was a debate to judge."}
+                </JudgeWaiting>
+              ) : verdictReport && verdictReady ? (
                 <VerdictView
-                  verdict={verdict}
-                  executions={executions}
-                  onExploreFutures={() => setStepOverride("futures")}
-                  onChallenge={() => setChatOpen(true)}
+                  analysis={analysis}
+                  report={verdictReport}
+                  decidedAt={verdict?.createdAt}
+                  voice={voice}
+                  futures={(scenarios ?? []).filter((s) => !s.parentScenarioId)}
+                  futuresPending={analysisActive}
+                  onStage={goToStep}
+                  onTest={(draft) => {
+                    goToStep("futures");
+                    setFutureDraft(draft);
+                  }}
+                  onAsk={(question) => {
+                    setChatDraft(question);
+                    setChatOpen(true);
+                  }}
                 />
-              ) : verdictMissing ? (
-                <div className="mx-auto flex max-w-md flex-col items-center pt-32 text-center">
-                  <AgentGlyph agentType="JUDGE" size={56} active={analysisActive} />
-                  <p className="mt-5 text-sm text-white/60">
-                    {analysisActive
-                      ? "The Judge is evaluating findings and debate. Your verdict will appear here shortly."
-                      : "No verdict was produced for this analysis."}
-                  </p>
-                </div>
+              ) : verdictMissing && !analysisActive ? (
+                <JudgeWaiting title="No verdict was reached" action={{ label: "Go to the debate", onClick: () => goToStep("debate") }}>
+                  The Judge couldn&apos;t finish this one. What the specialists found and argued is still here.
+                </JudgeWaiting>
               ) : (
-                <div className="pt-32 text-center text-xs uppercase tracking-[0.16em] text-white/45">
-                  Loading verdict…
-                </div>
+                <JudgeWaiting thinking title="The Judge is deciding">
+                  Weighing every finding and every challenge. The verdict opens here by itself.
+                </JudgeWaiting>
               )}
             </motion.div>
           )}
@@ -430,38 +622,155 @@ export default function AnalysisPage() {
           {step === "futures" && (
             <motion.div
               key="step-futures"
-              initial={{ opacity: 0, y: 8 }}
-              animate={{ opacity: 1, y: 0 }}
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
               transition={{ duration: 0.25, ease: ORACLE_EASE }}
-              className="h-full overflow-y-auto bg-black"
+              className="h-full overflow-hidden"
             >
-              <div className="mx-auto flex h-full max-w-[1440px] flex-col px-6 py-8">
+              {!stepUnlocked.futures ? (
+                <div className="mx-auto flex h-full max-w-md flex-col items-center justify-center px-6 text-center">
+                  <AgentOrb agentType="SIMULATOR" state="idle" size={140} />
+                  <h2 className={`${styles.title} mt-8 text-2xl`}>No futures without a verdict</h2>
+                  <p className="mt-3 text-base text-secondary">
+                    Every future starts from what the Judge decides, so that has to come first.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => goToStep(stepUnlocked.verdict ? "verdict" : stepUnlocked.debate ? "debate" : "investigate")}
+                    className="btn btn-primary mt-6"
+                  >
+                    {stepUnlocked.verdict ? "Go to the verdict" : stepUnlocked.debate ? "Go to the debate" : "Back to the investigation"}
+                  </button>
+                </div>
+              ) : (
                 <FuturesView
-                  analysisId={id}
-                  decisionTitle={analysis.decision.title}
+                  analysis={analysis}
+                  report={verdictReport}
+                  pending={analysisActive}
+                  draft={futureDraft}
+                  proposal={proposal}
+                  onVerdict={() => goToStep("verdict")}
+                  onRetry={() => resume.mutate()}
+                  retrying={resume.isPending}
+                  onAsk={() => setChatOpen(true)}
+                  onContext={setFutureContext}
                 />
-              </div>
+              )}
             </motion.div>
           )}
         </AnimatePresence>
       </div>
 
+      <Confirm
+        open={stopping}
+        onClose={() => setStopping(false)}
+        onConfirm={() => stop.mutate()}
+        busy={stop.isPending}
+        error={stop.isError ? "It couldn't be stopped. Check your connection and try again." : null}
+        title="Stop this investigation?"
+        action={stop.isPending ? "Stopping" : "Stop"}
+        keep="Keep going"
+      >
+        What the specialists have found so far is kept, and you can carry on later from the same place.
+      </Confirm>
+
       <ChatDock
         analysisId={id}
         open={chatOpen}
-        onClose={() => setChatOpen(false)}
-        context={{ view: step, agentType: selectedAgent ?? undefined }}
+        onClose={() => {
+          setChatOpen(false);
+          setChatDraft(null);
+        }}
+        draft={chatDraft}
+        context={{ view: step, agentType: inspecting?.agent, ...(step === "futures" ? futureContext : {}) }}
+        onProposal={(p) => {
+          setProposal(p);
+          setChatOpen(false);
+        }}
         placeholder={
-          selectedAgent
-            ? `Ask about ${AGENT_META[selectedAgent]?.label ?? selectedAgent}'s findings…`
+          inspecting
+            ? `Ask about the ${AGENT_META[inspecting.agent]?.label ?? inspecting.agent}'s findings…`
             : step === "futures"
-              ? "Ask about a scenario or propose a new branch…"
+              ? futureContext.scenarioName
+                ? "What if twice as many customers left?"
+                : "Ask about these futures…"
               : step === "verdict"
                 ? "Ask what would change this verdict…"
                 : "Ask ORACLE about the investigation…"
         }
       />
+
+      {/* Nothing is spoken on the map, and the map needs the room. */}
+      {step !== "futures" && <VoiceBar voice={voice} />}
     </div>
+  );
+}
+
+function JudgeWaiting({
+  title,
+  thinking = false,
+  action,
+  children,
+}: {
+  title: string;
+  thinking?: boolean;
+  action?: { label: string; onClick: () => void };
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="mx-auto flex h-full max-w-md flex-col items-center justify-center px-6 text-center">
+      <AgentOrb agentType="JUDGE" state={thinking ? "thinking" : "idle"} size={140} />
+      <h2 className={`${styles.title} mt-8 text-2xl`}>{title}</h2>
+      <p className="mt-3 text-base text-secondary">{children}</p>
+      {action && (
+        <button
+          type="button"
+          onClick={action.onClick}
+          className="btn btn-primary mt-6"
+        >
+          {action.label}
+        </button>
+      )}
+    </div>
+  );
+}
+
+type FlowStep = (typeof FLOW_STEPS)[number]["key"];
+
+function StepNav({
+  step,
+  unlocked,
+  done,
+  onGo,
+  className = "",
+}: {
+  step: Step;
+  unlocked: Record<FlowStep, boolean>;
+  done?: Record<FlowStep, boolean>;
+  onGo: (step: FlowStep) => void;
+  className?: string;
+}) {
+  return (
+    <nav aria-label="Stages" className={`items-center gap-1 ${className}`}>
+      {FLOW_STEPS.map((s) => {
+        const active = step === s.key || (step === "findings" && s.key === "investigate");
+        return (
+          <button
+            key={s.key}
+            type="button"
+            onClick={() => onGo(s.key)}
+            aria-current={active ? "step" : undefined}
+            className={`relative flex min-h-[44px] items-center gap-1.5 px-2 text-[15px] transition-colors sm:px-4 ${
+              active ? "text-foreground" : unlocked[s.key] ? "text-secondary hover:text-foreground" : "text-muted hover:text-secondary"
+            }`}
+          >
+            {s.label}
+            {done?.[s.key] && !active && <Check aria-label="done" className="h-3.5 w-3.5" />}
+            {active && <span aria-hidden className="absolute inset-x-2 bottom-1.5 h-px bg-white sm:inset-x-4" />}
+          </button>
+        );
+      })}
+    </nav>
   );
 }

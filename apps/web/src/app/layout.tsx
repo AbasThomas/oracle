@@ -1,40 +1,28 @@
-import type { Metadata } from "next";
-import { Geist, Geist_Mono, DM_Serif_Display } from "next/font/google";
+import type { Metadata, Viewport } from "next";
+import { hanken } from "@/lib/fonts";
 import "./globals.css";
 import { Providers } from "@/components/providers";
 
-const geistSans = Geist({
-  subsets: ["latin"],
-  variable: "--font-geist-sans",
-  display: "swap",
-});
+const description = "Six AI specialists investigate your decision, argue it out and give you a verdict. Then you explore what happens next.";
 
-const geistMono = Geist_Mono({
-  subsets: ["latin"],
-  variable: "--font-geist-mono",
-  display: "swap",
-});
-
-const dmSerifDisplay = DM_Serif_Display({
-  subsets: ["latin"],
-  weight: "400",
-  style: ["normal", "italic"],
-  variable: "--font-serif",
-  display: "swap",
-});
+// Where the site is hosted, for link previews. Vercel fills in its own address.
+const site = process.env.NEXT_PUBLIC_SITE_URL ?? (process.env.VERCEL_PROJECT_PRODUCTION_URL ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}` : "http://localhost:3000");
 
 export const metadata: Metadata = {
-  title: "ORACLE — Decision Intelligence",
-  description:
-    "Every decision creates a future. Watch a network of specialized agents investigate, debate, and simulate the possibilities before you commit.",
+  metadataBase: new URL(site),
+  title: { default: "ORACLE: put your decision on trial", template: "%s | ORACLE" },
+  description,
+  applicationName: "ORACLE",
+  openGraph: { title: "ORACLE: put your decision on trial", description, siteName: "ORACLE", type: "website" },
+  twitter: { card: "summary_large_image" },
 };
+
+export const viewport: Viewport = { themeColor: "#080808", colorScheme: "dark" };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="en" className="dark">
-      <body
-        className={`${geistSans.variable} ${geistMono.variable} ${dmSerifDisplay.variable} bg-background font-sans text-foreground`}
-      >
+      <body className={`${hanken.variable} bg-background font-sans text-foreground`}>
         <Providers>{children}</Providers>
       </body>
     </html>

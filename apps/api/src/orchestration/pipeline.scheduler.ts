@@ -21,7 +21,23 @@ export class PipelineScheduler {
   private readonly logger = new Logger(PipelineScheduler.name);
 
   get mode(): PipelineMode {
-    return process.env.QSTASH_TOKEN ? 'qstash' : 'inline';
+    if (!process.env.QSTASH_TOKEN) return 'inline';
+    // QStash delivers over public HTTP — it can never reach localhost/loopback.
+    // A local API_PUBLIC_URL means callbacks would be undeliverable, so run
+    // the pipeline in-process instead.
+    const host = this.apiHost();
+    if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host.endsWith('.local')) {
+      return 'inline';
+    }
+    return 'qstash';
+  }
+
+  private apiHost(): string {
+    try {
+      return new URL(this.apiBaseUrl).hostname.toLowerCase();
+    } catch {
+      return '';
+    }
   }
 
   private get apiBaseUrl(): string {

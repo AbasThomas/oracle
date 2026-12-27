@@ -35,6 +35,15 @@ export const CreateAnalysisSchema = z.object({
   configuration: z.record(z.unknown()).optional(),
 });
 
+/** What the history page can ask for. `state` groups statuses the way people think of them. */
+export const AnalysisListQuerySchema = z.object({
+  page: z.coerce.number().int().min(1).default(1),
+  pageSize: z.coerce.number().int().min(1).max(100).default(20),
+  search: z.string().trim().max(200).optional(),
+  status: AnalysisStatusSchema.optional(),
+  state: z.enum(["active", "ready", "stopped"]).optional(),
+});
+
 export const AnalysisSchema = z.object({
   id: z.string(),
   decisionId: z.string(),
@@ -51,5 +60,6 @@ export const AnalysisSchema = z.object({
 export type AnalysisStatus = z.infer<typeof AnalysisStatusSchema>;
 export type AgentType = z.infer<typeof AgentTypeSchema>;
 export type AgentStatus = z.infer<typeof AgentStatusSchema>;
+export type AnalysisListQuery = z.infer<typeof AnalysisListQuerySchema>;
 export type CreateAnalysisInput = z.infer<typeof CreateAnalysisSchema>;
 export type Analysis = z.infer<typeof AnalysisSchema>;

@@ -1,17 +1,22 @@
 import { Injectable, Logger } from '@nestjs/common';
 import {
   buildChallengePrompt,
+  buildFollowUpPrompt,
   buildResponsePrompt,
-  createAIProvider,
+  createRoutedAIProvider,
   createSearchProvider,
   createSpecialistAgents,
   debateFixture,
+  fallbackAssignment,
+  planAssignments,
   DebateTurnSchema,
   JudgeAgent,
   SimulatorAgent,
   type Agent,
+  type AgentExecutionMeta,
   type AgentInput,
   type AIProvider,
+  type Assignment,
   type DebateContext,
   type DebateFindingRef,
   type DecisionContext,
@@ -24,7 +29,7 @@ import {
 } from '@oracle/agent-engine';
 import { runSimulation } from '@oracle/simulation-engine';
 import { SPECIALIST_AGENTS, TERMINAL_ANALYSIS_STATUSES } from '@oracle/shared';
-import type { AnalysisEventType, AgentType } from '@oracle/contracts';
+import type { AnalysisEventType, AnalysisStatus, AgentType } from '@oracle/contracts';
 import { PrismaService } from '../prisma/prisma.service';
 import { EventsService } from '../events/events.service';
 import { Prisma } from '../generated/prisma';
@@ -37,6 +42,9 @@ const DEBATE_CONCURRENCY = 2;
 // Max wall-time one serverless invocation spends stepping before yielding to
 // the next scheduled invocation. Keeps every step well under platform limits.
 const DEFAULT_STEP_BUDGET_MS = Number(process.env.PIPELINE_STEP_BUDGET_MS) || 100_000;
+// Per-agent wall-clock budget. The router adds its own per-call timeout;
+// this bounds the whole agent execution (search + generation + retries).
+const AGENT_TIMEOUT_MS = Number(process.env.AGENT_TIMEOUT_MS) || 180_000;
 
 const CATEGORY_MAP: Record<string, 'OPPORTUNITY' | 'RISK' | 'ASSUMPTION' | 'WEAKNESS' | 'RECOMMENDATION'> = {
   opportunity: 'OPPORTUNITY',
@@ -58,6 +66,8 @@ const SOURCE_TYPE_MAP: Record<string, 'WEB' | 'ACADEMIC' | 'NEWS' | 'GOVERNMENT'
 const CHALLENGERS: AgentType[] = ['SKEPTIC', 'RED_TEAM'];
 const DEBATE_TARGETS: AgentType[] = ['STRATEGIST', 'ADVOCATE', 'RESEARCHER'];
 const FINDINGS_PER_CHALLENGE = 3;
+// Briefing is a nicety: a slow model must not hold up the investigation.
+const PLANNING_TIMEOUT_MS = 20_000;
 
 @Injectable()
 export class OrchestratorService {
@@ -72,7 +82,7 @@ export class OrchestratorService {
     private readonly prisma: PrismaService,
     private readonly events: EventsService
   ) {
-    this.provider = createAIProvider();
+    this.provider = createRoutedAIProvider();
     const search: SearchProvider = createSearchProvider();
     this.agents = createSpecialistAgents(this.provider, search);
     this.judge = new JudgeAgent(this.provider);
@@ -81,6 +91,59 @@ export class OrchestratorService {
 
   isRunning(analysisId: string): boolean {
     return this.running.has(analysisId);
+  }
+
+  /** How long an unfinished analysis can be silent before it counts as abandoned. */
+  static readonly STALE_MS = AGENT_TIMEOUT_MS + 60_000;
+
+  /**
+   * Makes an interrupted analysis runnable again from its last finished step.
+   * Returns false when there is nothing to do, or something else is still on it.
+   */
+  async prepareResume(analysisId: string): Promise<boolean> {
+    if (this.running.has(analysisId)) {
+      // Stopped, then wanted back before its last step had finished: just un-stop it.
+      const now = await this.prisma.analysis.findUnique({ where: { id: analysisId } });
+      if (now?.status === 'CANCELLED') {
+        await this.prisma.analysis.updateMany({
+          where: { id: analysisId, status: 'CANCELLED' },
+          data: { status: statusAt(now.pipelineCursor ?? 'planning'), completedAt: null },
+        });
+      }
+      return false;
+    }
+    const analysis = await this.prisma.analysis.findUnique({
+      where: { id: analysisId },
+      include: { verdict: { select: { id: true } }, _count: { select: { scenarios: true } } },
+    });
+    if (!analysis) return false;
+
+    let cursor = analysis.pipelineCursor ?? 'planning';
+    if (analysis.status === 'COMPLETED') {
+      // Finished, but the Judge or the Simulator had failed.
+      if (analysis.verdict && analysis._count.scenarios > 0) return false;
+      cursor = analysis.verdict ? 'scenarios' : 'judge';
+    } else if (!TERMINAL_ANALYSIS_STATUSES.includes(analysis.status)) {
+      const last = await this.prisma.analysisEvent.findFirst({
+        where: { analysisId },
+        orderBy: { seq: 'desc' },
+        select: { createdAt: true },
+      });
+      const seen = Math.max(last?.createdAt.getTime() ?? 0, analysis.updatedAt.getTime());
+      if (Date.now() - seen < OrchestratorService.STALE_MS) return false;
+    }
+
+    // Matching on updatedAt lets only one of several simultaneous requests win.
+    const claimed = await this.prisma.analysis.updateMany({
+      where: { id: analysisId, status: analysis.status, updatedAt: analysis.updatedAt },
+      data: { status: statusAt(cursor), pipelineCursor: cursor, completedAt: null },
+    });
+    if (claimed.count === 0) return false;
+    await this.prisma.agentExecution.deleteMany({
+      where: { analysisId, agentType: { in: ['JUDGE', 'SIMULATOR'] }, status: { not: 'COMPLETED' } },
+    });
+    await this.emit(analysisId, 'analysis.stage_changed', { stage: 'resumed', resumed: true });
+    return true;
   }
 
   /** Fire-and-forget entry point (legacy/in-process mode). Never throws. */
@@ -109,7 +172,15 @@ export class OrchestratorService {
    * after a step completes, so a retried invocation re-runs at most one step.
    */
   async advanceOnce(analysisId: string, budgetMs = DEFAULT_STEP_BUDGET_MS): Promise<{ done: boolean }> {
-    const deadline = Date.now() + budgetMs;
+    try {
+      return await this.stepUntil(analysisId, Date.now() + budgetMs);
+    } finally {
+      // The host may freeze this process the moment it answers.
+      await this.events.flush(analysisId);
+    }
+  }
+
+  private async stepUntil(analysisId: string, deadline: number): Promise<{ done: boolean }> {
     while (Date.now() < deadline) {
       const more = await this.runNextStep(analysisId);
       if (!more) return { done: true };
@@ -165,7 +236,9 @@ export class OrchestratorService {
         where: { id: analysisId },
         data: { startedAt: new Date() },
       });
-      this.emit(analysisId, 'analysis.started', { decisionId: analysis.decisionId });
+      const assignments = await this.briefSpecialists(decision);
+      // Awaited: the agent steps read their assignment back from this event.
+      await this.emit(analysisId, 'analysis.started', { decisionId: analysis.decisionId, assignments });
       await this.setCursor(analysisId, `agent:${SPECIALIST_AGENTS[0]}`);
       return true;
     }
@@ -189,6 +262,8 @@ export class OrchestratorService {
       // advanced (crash between persist and setCursor), don't re-run the agent —
       // fall through to the normal cursor transition below.
       if (existing?.status !== 'COMPLETED') {
+        // Anything half-saved by an interrupted attempt would show up twice.
+        if (existing) await this.prisma.finding.deleteMany({ where: { analysisId, agentExecutionId: existing.id } });
         await this.runAgent(analysisId, agentType, existing?.id ?? null, decision);
       }
       const nextIdx = idx + 1;
@@ -214,30 +289,55 @@ export class OrchestratorService {
       }
       await this.setStage(analysisId, 'DEBATING', 'debate', 60);
       this.emit(analysisId, 'debate.started', { findings: findings.length });
-      await this.runDebateChallenges(analysisId, decision, findings);
-      await this.setCursor(analysisId, 'debate:2');
+      await this.setCursor(analysisId, `debate:exchange:${DEBATE_TARGETS[0]}`);
       return true;
     }
 
+    // One exchange per step: a specialist's findings are challenged (round 1)
+    // that specialist answers (round 2), and a challenger says whether that
+    // settled it (round 3) before the table moves on.
+    if (cursor.startsWith('debate:exchange:')) {
+      const target = cursor.slice('debate:exchange:'.length) as AgentType;
+      const idx = DEBATE_TARGETS.indexOf(target);
+      const findings = await this.loadFindingsForDebate(analysisId);
+      if (idx !== -1) {
+        await this.runDebateChallenges(analysisId, decision, findings, target);
+        await this.runDebateResponses(analysisId, decision, findings, target);
+        await this.runDebateFollowUp(analysisId, decision, findings, target);
+      }
+      const next = idx === -1 ? undefined : DEBATE_TARGETS[idx + 1];
+      if (next) {
+        await this.prisma.analysis.update({
+          where: { id: analysisId },
+          data: { progress: 60 + (idx + 1) * 4 },
+        });
+        await this.setCursor(analysisId, `debate:exchange:${next}`);
+      } else {
+        await this.finishDebate(analysisId);
+      }
+      return true;
+    }
+
+    // Analyses that were mid-debate when exchanges were introduced.
     if (cursor === 'debate:2') {
       const findings = await this.loadFindingsForDebate(analysisId);
-      await this.runDebateResponses(analysisId, decision, findings);
-      await this.resolveDebate(analysisId);
-      const messageCount = await this.prisma.debateMessage.count({ where: { analysisId } });
-      this.emit(analysisId, 'debate.completed', { messages: messageCount });
-      await this.prisma.analysis.update({ where: { id: analysisId }, data: { progress: 72 } });
-      await this.setCursor(analysisId, 'judge');
+      for (const target of DEBATE_TARGETS) {
+        await this.runDebateResponses(analysisId, decision, findings, target);
+      }
+      await this.finishDebate(analysisId);
       return true;
     }
 
     if (cursor === 'judge') {
-      await this.runJudge(analysisId, decision);
+      const judged = await this.prisma.verdict.count({ where: { analysisId } });
+      if (judged === 0) await this.runJudge(analysisId, decision);
       await this.setCursor(analysisId, 'scenarios');
       return true;
     }
 
     if (cursor === 'scenarios') {
-      await this.runScenarios(analysisId, decision);
+      const imagined = await this.prisma.scenario.count({ where: { analysisId } });
+      if (imagined === 0) await this.runScenarios(analysisId, decision);
       await this.setCursor(analysisId, 'done');
       return true;
     }
@@ -256,7 +356,49 @@ export class OrchestratorService {
   }
 
   private emit(analysisId: string, type: AnalysisEventType, data: Record<string, unknown> = {}) {
-    this.events.publish(analysisId, { type, data });
+    return this.events.publish(analysisId, { type, data });
+  }
+
+  private async briefSpecialists(decision: DecisionContext): Promise<Assignment[]> {
+    try {
+      return await withTimeout(
+        planAssignments(this.provider, decision, SPECIALIST_AGENTS),
+        PLANNING_TIMEOUT_MS,
+        'Briefing'
+      );
+    } catch (error) {
+      this.logger.warn(`Briefing fell back to defaults: ${String(error)}`);
+      return SPECIALIST_AGENTS.map((a) => fallbackAssignment(a, decision));
+    }
+  }
+
+  /** The assignment ORACLE gave this specialist, read back from the event log. */
+  private async loadAssignment(
+    analysisId: string,
+    agentType: AgentType,
+    decision: DecisionContext
+  ): Promise<Assignment> {
+    const row = await this.prisma.analysisEvent.findFirst({
+      where: { analysisId, type: 'analysis.started' },
+      orderBy: { seq: 'desc' },
+      select: { data: true },
+    });
+    const planned = (row?.data as { assignments?: Assignment[] } | null)?.assignments;
+    return (
+      planned?.find((a) => a.agent === agentType && a.focus && a.narration) ??
+      fallbackAssignment(agentType, decision)
+    );
+  }
+
+  private async finishDebate(analysisId: string): Promise<void> {
+    await this.resolveDebate(analysisId);
+    const [messages, unresolved] = await Promise.all([
+      this.prisma.debateMessage.count({ where: { analysisId } }),
+      this.prisma.debateMessage.count({ where: { analysisId, resolutionStatus: 'UNRESOLVED' } }),
+    ]);
+    this.emit(analysisId, 'debate.completed', { messages, unresolved });
+    await this.prisma.analysis.update({ where: { id: analysisId }, data: { progress: 72 } });
+    await this.setCursor(analysisId, 'judge');
   }
 
   private async isCancelled(analysisId: string): Promise<boolean> {
@@ -299,31 +441,68 @@ export class OrchestratorService {
         })
       ).id;
 
+    const assignment = await this.loadAssignment(analysisId, agentType, decision);
     const input: AgentInput = {
       analysisId,
       agentType,
       decision,
-      context: { analysisId, decision },
+      context: { analysisId, decision, notes: assignment.focus },
     };
 
     let lastError: unknown;
     for (let attempt = 1; attempt <= MAX_AGENT_ATTEMPTS; attempt++) {
+      // Single meta object shared with the provider call — the router writes
+      // provider/model back onto it, and we persist it after success.
+      const meta: AgentExecutionMeta = {
+        attempt,
+        onProgress: (info) =>
+          this.emit(analysisId, 'agent.progress', { agent: agentType, ...info }),
+        onFallback: (info) =>
+          this.emit(analysisId, 'provider.fallback', {
+            agent: agentType,
+            from: info.from,
+            to: info.to,
+            reason: info.reason,
+          }),
+      };
       try {
         await this.prisma.agentExecution.update({
           where: { id: execId },
           data: { status: 'RUNNING', attempt, startedAt: new Date(), errorMessage: null },
         });
         if (attempt === 1) {
-          this.emit(analysisId, 'agent.started', { agent: agentType });
+          this.emit(analysisId, 'agent.started', {
+            agent: agentType,
+            focus: assignment.focus,
+            narration: assignment.narration,
+          });
+        } else {
+          this.emit(analysisId, 'agent.thinking', {
+            agent: agentType,
+            attempt,
+            message: 'Retrying after a transient failure',
+          });
         }
 
-        const result = await agent.execute(input, { attempt });
-        await this.persistAgentResult(analysisId, execId, agentType, result);
+        const result = await withTimeout(
+          agent.execute(input, meta),
+          AGENT_TIMEOUT_MS,
+          `Agent ${agentType}`
+        );
+        await this.persistAgentResult(analysisId, execId, agentType, result, meta);
 
+        this.emit(analysisId, 'agent.output', {
+          agent: agentType,
+          summary: clipText(result.summary, 400),
+          provider: meta.provider ?? null,
+          model: meta.model ?? null,
+        });
         this.emit(analysisId, 'agent.completed', {
           agent: agentType,
           findingsCount: result.findings.length,
           evidenceCount: result.evidence.length,
+          summary: clipText(result.summary, 400),
+          ...(result.spoken_summary ? { spoken_summary: result.spoken_summary } : {}),
         });
         return;
       } catch (error) {
@@ -344,7 +523,8 @@ export class OrchestratorService {
     analysisId: string,
     executionId: string,
     agentType: AgentType,
-    result: StructuredAgentResult
+    result: StructuredAgentResult,
+    meta?: AgentExecutionMeta
   ): Promise<void> {
     const evidenceIdByRef = new Map<string, string>();
     let evidenceCount = 0;
@@ -403,6 +583,7 @@ export class OrchestratorService {
         findingId: created.id,
         title: finding.title,
         category: finding.category,
+        confidence: created.confidence,
       });
     }
 
@@ -411,7 +592,7 @@ export class OrchestratorService {
       data: {
         status: 'COMPLETED',
         completedAt: new Date(),
-        model: process.env.MODEL_SPECIALIST ?? this.provider.name,
+        model: formatExecutionModel(meta) ?? process.env.MODEL_SPECIALIST ?? this.provider.name,
         promptVersion: PROMPT_VERSION,
         output: {
           agent: result.agent,
@@ -430,27 +611,43 @@ export class OrchestratorService {
   // Stages 3-4: structured debate (challenge round + response round)
   // ------------------------------------------------------------------
 
-  /** Debate round 1: challenger agents probe the findings of producer agents. */
+  private async loadDiscussion(analysisId: string): Promise<DebateContext['discussion']> {
+    return this.prisma.debateMessage.findMany({
+      where: { analysisId },
+      orderBy: { createdAt: 'asc' },
+      select: { authorAgent: true, targetAgent: true, content: true },
+    });
+  }
+
+  /** Debate round 1: challenger agents probe the findings of one producer agent. */
   private async runDebateChallenges(
     analysisId: string,
     decision: DecisionContext,
-    findings: DebateFindingRef[]
+    findings: DebateFindingRef[],
+    target: AgentType
   ): Promise<void> {
-    const ctx: DebateContext = { analysisId, decision, findings };
+    // Retry safety: a re-run of this step must not challenge the same agent twice.
+    const already = await this.prisma.debateMessage.count({
+      where: { analysisId, round: 1, targetAgent: agentName(target) },
+    });
+    if (already > 0) return;
     const turns: {
       challenger: AgentType;
       target: AgentType;
       selected: DebateFindingRef[];
     }[] = [];
-    for (const challenger of CHALLENGERS) {
-      for (const target of DEBATE_TARGETS) {
-        const targetFindings = findings.filter((f) => f.agent === agentName(target));
-        if (targetFindings.length === 0) continue;
-        turns.push({ challenger, target, selected: pickChallengeTargets(targetFindings) });
-      }
+    const targetFindings = findings.filter((f) => f.agent === agentName(target));
+    if (targetFindings.length === 0) return;
+    // Alternate who goes last: they also get the follow-up in round 3.
+    const order = DEBATE_TARGETS.indexOf(target) % 2 ? [...CHALLENGERS].reverse() : CHALLENGERS;
+    for (const challenger of order) {
+      turns.push({ challenger, target, selected: pickChallengeTargets(targetFindings) });
     }
-    await mapWithConcurrency(turns, DEBATE_CONCURRENCY, async (t) => {
+    // One at a time, so the second challenger has heard the first.
+    for (const t of turns) {
       if (await this.isCancelled(analysisId)) return;
+      const discussion = await this.loadDiscussion(analysisId);
+      const ctx: DebateContext = { analysisId, decision, findings, discussion };
       await this.generateDebateTurn(
         analysisId,
         ctx,
@@ -460,18 +657,24 @@ export class OrchestratorService {
         1,
         'challenge'
       );
-    });
+    }
   }
 
-  /** Debate round 2: authors respond to the challenges they received. */
+  /** Debate round 2: the challenged agent responds to the challenges it received. */
   private async runDebateResponses(
     analysisId: string,
     decision: DecisionContext,
-    findings: DebateFindingRef[]
+    findings: DebateFindingRef[],
+    target: AgentType
   ): Promise<void> {
-    const ctx: DebateContext = { analysisId, decision, findings };
+    const already = await this.prisma.debateMessage.count({
+      where: { analysisId, round: 2, authorAgent: agentName(target) },
+    });
+    if (already > 0) return;
+    const discussion = await this.loadDiscussion(analysisId);
+    const ctx: DebateContext = { analysisId, decision, findings, discussion };
     const round1 = await this.prisma.debateMessage.findMany({
-      where: { analysisId, round: 1 },
+      where: { analysisId, round: 1, targetAgent: agentName(target) },
       orderBy: { createdAt: 'asc' },
     });
     const byTarget = new Map<string, typeof round1>();
@@ -513,8 +716,48 @@ export class OrchestratorService {
   }
 
   /**
+   * Debate round 3: whoever challenged last reacts to the answer they got. One
+   * short turn per exchange, so the argument lands without going in circles.
+   */
+  private async runDebateFollowUp(
+    analysisId: string,
+    decision: DecisionContext,
+    findings: DebateFindingRef[],
+    target: AgentType
+  ): Promise<void> {
+    if (await this.isCancelled(analysisId)) return;
+    const messages = await this.prisma.debateMessage.findMany({
+      where: { analysisId },
+      orderBy: { createdAt: 'asc' },
+    });
+    const name = agentName(target);
+    if (messages.some((m) => m.round === 3 && m.targetAgent === name)) return;
+    const answers = messages.filter((m) => m.round === 2 && m.authorAgent === name);
+    const challenge = messages
+      .filter((m) => m.round === 1 && m.targetAgent === name)
+      .reverse()
+      .find((c) => answers.some((a) => a.targetAgent === c.authorAgent));
+    const answer = answers.filter((a) => a.targetAgent === challenge?.authorAgent).at(-1);
+    const challenger = CHALLENGERS.find((c) => agentName(c) === challenge?.authorAgent);
+    if (!challenge || !answer || !challenger) return;
+
+    const referencedFindingId = (challenge.referencedFindings as string[] | null)?.[0] ?? '';
+    await this.generateDebateTurn(
+      analysisId,
+      { analysisId, decision, findings },
+      challenger,
+      target,
+      findings.filter((f) => f.id === referencedFindingId),
+      3,
+      'followup',
+      [{ authorAgent: name, content: challenge.content, referencedFindingId, answer: answer.content }]
+    );
+  }
+
+  /**
    * Marks round-1 challenges RESOLVED when a later-round message references the
-   * same finding, UNRESOLVED otherwise. Gives the Judge and UI a clean signal
+   * same finding, UNRESOLVED otherwise. A challenger who wasn't convinced by the
+   * answer (round 3) keeps their challenge open. Gives the Judge and UI a clean signal
    * of which disputes survived the debate.
    */
   private async resolveDebate(analysisId: string): Promise<void> {
@@ -538,9 +781,13 @@ export class OrchestratorService {
     for (const m of messages) {
       if (m.resolutionStatus !== 'PENDING' || m.messageType !== 'CHALLENGE' || m.round !== 1) continue;
       const refs = (m.referencedFindings as string[] | null) ?? [];
-      const resolved =
+      const answered =
         (m.targetAgent != null && responders.has(m.targetAgent)) ||
         refs.some((id) => laterRefs.has(id));
+      const reaction = messages.find(
+        (r) => r.round === 3 && r.authorAgent === m.authorAgent && r.targetAgent === m.targetAgent
+      );
+      const resolved = answered && reaction?.messageType !== 'COUNTERARGUMENT';
       await this.prisma.debateMessage.update({
         where: { id: m.id },
         data: { resolutionStatus: resolved ? 'RESOLVED' : 'UNRESOLVED' },
@@ -555,8 +802,14 @@ export class OrchestratorService {
     targetType: AgentType | null,
     targetFindings: DebateFindingRef[],
     round: number,
-    kind: 'challenge' | 'response',
-    challenges?: { authorAgent: string; content: string; referencedFindingId: string }[]
+    kind: 'challenge' | 'response' | 'followup',
+    challenges?: {
+      authorAgent: string;
+      content: string;
+      referencedFindingId: string;
+      /** Set for a follow-up: the answer being reacted to. */
+      answer?: string;
+    }[]
   ): Promise<void> {
     const authorName = agentName(authorType);
     const targetName = targetType ? agentName(targetType) : null;
@@ -565,17 +818,30 @@ export class OrchestratorService {
       const prompt =
         kind === 'challenge' && targetType
           ? buildChallengePrompt(ctx, authorType, targetType, targetFindings)
-          : buildResponsePrompt(ctx, authorType, challenges ?? []);
+          : kind === 'followup' && targetType && challenges?.[0]
+            ? buildFollowUpPrompt(ctx, authorType, targetType, challenges[0], challenges[0].answer ?? '')
+            : buildResponsePrompt(ctx, authorType, challenges ?? []);
 
-      const firstRef = targetFindings[0] ?? ctx.findings[0];
+      const firstRef =
+        targetFindings[0] ??
+        ctx.findings.find((f) => f.id === challenges?.[0]?.referencedFindingId) ??
+        ctx.findings[0];
       const turn = await this.provider.generateStructured(
         prompt,
         DebateTurnSchema,
         {
           model: process.env.MODEL_SPECIALIST,
+          agentType: authorType,
+          onFallback: (info) =>
+            this.emit(analysisId, 'provider.fallback', {
+              agent: authorType,
+              from: info.from,
+              to: info.to,
+              reason: info.reason,
+            }),
           system:
-            'You are a participant in ORACLE\'s structured agent debate. Produce precise, evidence-referencing challenge or response messages. Never invent findings.',
-          temperature: 0.4,
+            'You are a participant in ORACLE\'s structured agent debate. Your points are precise and grounded in the findings; your delivery is a real person talking. Never invent findings.',
+          temperature: 0.7,
           maxTokens: 2048,
           fixture:
             this.provider.name === 'mock' && firstRef
@@ -584,22 +850,30 @@ export class OrchestratorService {
                   targetName ?? 'all',
                   kind,
                   firstRef.id,
-                  firstRef.title
+                  firstRef.title,
+                  challenges?.map((c) => c.authorAgent)
                 )
               : undefined,
         }
       );
 
-      for (const msg of turn.messages) {
+      const knownFindings = new Set(ctx.findings.map((f) => f.id));
+      for (const msg of kind === 'followup' ? turn.messages.slice(0, 1) : turn.messages) {
+        const referencedId = knownFindings.has(msg.referencedFindingId)
+          ? msg.referencedFindingId
+          : (firstRef?.id ?? msg.referencedFindingId);
+        // Who is speaking is decided here, never by the model. A reply goes to
+        // the agent it names, else to whoever challenged that finding.
+        const replyTo = targetName ?? resolveReplyTarget(msg.targetAgent, referencedId, challenges);
         const created = await this.prisma.debateMessage.create({
           data: {
             analysisId,
             round,
-            authorAgent: msg.authorAgent || authorName,
-            targetAgent: msg.targetAgent || targetName,
+            authorAgent: authorName,
+            targetAgent: replyTo,
             messageType: msg.messageType,
             content: msg.content,
-            referencedFindings: [msg.referencedFindingId] as unknown as Prisma.InputJsonValue,
+            referencedFindings: [referencedId] as unknown as Prisma.InputJsonValue,
             resolutionStatus: 'PENDING',
           },
         });
@@ -623,6 +897,7 @@ export class OrchestratorService {
 
   private async runJudge(analysisId: string, decision: DecisionContext): Promise<void> {
     await this.setStage(analysisId, 'EVALUATING', 'verdict', 78);
+    this.emit(analysisId, 'analysis.synthesizing', { stage: 'verdict' });
 
     const execution = await this.prisma.agentExecution.create({
       data: { analysisId, agentType: 'JUDGE', status: 'RUNNING', startedAt: new Date(), attempt: 1 },
@@ -630,6 +905,15 @@ export class OrchestratorService {
     this.emit(analysisId, 'agent.started', { agent: 'JUDGE' });
 
     try {
+      const meta: AgentExecutionMeta = {
+        onFallback: (info) =>
+          this.emit(analysisId, 'provider.fallback', {
+            agent: 'JUDGE',
+            from: info.from,
+            to: info.to,
+            reason: info.reason,
+          }),
+      };
       const [findingRows, evidenceRows, debateRows] = await Promise.all([
         this.prisma.finding.findMany({
           where: { analysisId },
@@ -645,6 +929,7 @@ export class OrchestratorService {
         decision,
         findings: findingRows.map(
           (f): JudgeFinding => ({
+            id: f.id,
             agent: f.agentExecution?.agentType.toLowerCase() ?? 'unknown',
             category: f.category.toLowerCase(),
             title: f.title,
@@ -654,6 +939,7 @@ export class OrchestratorService {
         ),
         evidence: evidenceRows.map(
           (e): JudgeEvidence => ({
+            id: e.id,
             title: e.title,
             url: e.url,
             publisher: e.publisher,
@@ -662,6 +948,7 @@ export class OrchestratorService {
         ),
         debateMessages: debateRows.map(
           (m): JudgeDebateMessage => ({
+            id: m.id,
             round: m.round,
             authorAgent: m.authorAgent,
             targetAgent: m.targetAgent,
@@ -670,7 +957,7 @@ export class OrchestratorService {
             resolutionStatus: m.resolutionStatus,
           })
         ),
-      });
+      }, meta);
 
       await this.prisma.verdict.create({
         data: {
@@ -692,9 +979,13 @@ export class OrchestratorService {
         data: {
           status: 'COMPLETED',
           completedAt: new Date(),
-          model: process.env.MODEL_JUDGE ?? this.provider.name,
+          model: formatExecutionModel(meta) ?? process.env.MODEL_JUDGE ?? this.provider.name,
           promptVersion: PROMPT_VERSION,
-          output: { findingsCount: findingRows.length, debateCount: debateRows.length } as unknown as Prisma.InputJsonValue,
+          output: {
+            findingsCount: findingRows.length,
+            debateCount: debateRows.length,
+            verdict: verdict.detail,
+          } as unknown as Prisma.InputJsonValue,
         },
       });
       this.emit(analysisId, 'agent.completed', { agent: 'JUDGE' });
@@ -734,12 +1025,28 @@ export class OrchestratorService {
         }),
       ]);
 
-      const scenarioSet = await this.simulator.execute({
-        analysisId,
-        decision,
-        verdictSummary: verdict?.summary,
-        keyRisks: riskFindings.map((r) => r.title),
-      });
+      const meta: AgentExecutionMeta = {
+        onFallback: (info) =>
+          this.emit(analysisId, 'provider.fallback', {
+            agent: 'SIMULATOR',
+            from: info.from,
+            to: info.to,
+            reason: info.reason,
+          }),
+      };
+      const scenarioSet = await withTimeout(
+        this.simulator.execute(
+          {
+            analysisId,
+            decision,
+            verdictSummary: verdict?.summary,
+            keyRisks: riskFindings.map((r) => r.title),
+          },
+          meta
+        ),
+        AGENT_TIMEOUT_MS,
+        'Agent SIMULATOR'
+      );
 
       for (const draft of scenarioSet.scenarios) {
         await this.persistScenario(analysisId, draft);
@@ -750,7 +1057,7 @@ export class OrchestratorService {
         data: {
           status: 'COMPLETED',
           completedAt: new Date(),
-          model: process.env.MODEL_SIMULATOR ?? this.provider.name,
+          model: formatExecutionModel(meta) ?? process.env.MODEL_SIMULATOR ?? this.provider.name,
           promptVersion: PROMPT_VERSION,
           output: { scenarios: scenarioSet.scenarios.length } as unknown as Prisma.InputJsonValue,
         },
@@ -856,6 +1163,15 @@ export class OrchestratorService {
   }
 }
 
+/** The status a pipeline position belongs to. */
+function statusAt(cursor: string): AnalysisStatus {
+  if (cursor === 'planning') return 'PLANNING';
+  if (cursor.startsWith('agent:')) return 'RUNNING';
+  if (cursor.startsWith('debate:')) return 'DEBATING';
+  if (cursor === 'judge') return 'EVALUATING';
+  return 'SIMULATING';
+}
+
 // Findings most worth challenging: weakest categories first, then lowest confidence.
 const CHALLENGE_PRIORITY: Record<string, number> = {
   assumption: 0,
@@ -893,6 +1209,43 @@ function pickChallengeTargets(findings: DebateFindingRef[]): DebateFindingRef[] 
 
 function agentName(type: AgentType): string {
   return type.toLowerCase();
+}
+
+function resolveReplyTarget(
+  named: string,
+  findingId: string,
+  challenges: { authorAgent: string; referencedFindingId: string }[] = []
+): string | null {
+  const key = named.trim().toLowerCase().replace(/[\s-]+/g, '_');
+  return (
+    challenges.find((c) => c.authorAgent === key)?.authorAgent ??
+    challenges.find((c) => c.referencedFindingId === findingId)?.authorAgent ??
+    challenges[0]?.authorAgent ??
+    null
+  );
+}
+
+function clipText(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max)}…` : text;
+}
+
+/** "provider/model" when the router recorded both, else whatever is known. */
+function formatExecutionModel(meta?: AgentExecutionMeta): string | undefined {
+  if (!meta) return undefined;
+  if (meta.provider && meta.model) return `${meta.provider}/${meta.model}`;
+  return meta.model ?? meta.provider;
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
 }
 
 function parseDate(value?: string): Date | null {

@@ -20,3 +20,10 @@ apps/api/src/generated/
 .turbo/
 coverage/
 .neon
+
+.next-stale*/
+.worktrees/
+AppData/
+Claude outputs/
+.qodo/
+_previous/

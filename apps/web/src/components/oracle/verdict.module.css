@@ -1,0 +1,237 @@
+/* Verdict. Fonts and focus rings come from the page shell. */
+.page {
+  height: 100%;
+  overflow-y: auto;
+  scroll-padding-top: 32px;
+  color: #f5f5f5;
+}
+
+/* ── The reveal ────────────────────────────────── */
+.stage {
+  container-type: inline-size;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: 100%;
+  padding: 16px 20px 28px;
+  text-align: center;
+}
+.bench {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+}
+.side {
+  display: flex;
+  gap: clamp(6px, 2.4cqw, 34px);
+}
+.side:first-child {
+  justify-content: flex-end;
+}
+.witness {
+  opacity: 0.42;
+}
+.judge {
+  margin: 0 clamp(10px, 3cqw, 48px);
+}
+.verdict {
+  /* Thin letters average about 0.5em. */
+  --fit: calc(100cqw / (var(--longest) * 0.56));
+  margin-top: 12px;
+  /* Leaves room for the recommendation and the controls on a laptop screen. */
+  font-size: clamp(30px, min(var(--fit), var(--tall)), 132px);
+  font-weight: 200;
+  line-height: 1.02;
+  letter-spacing: -0.05em;
+}
+.verdict > span {
+  display: block;
+  overflow: hidden;
+  padding: 0.03em 0.06em;
+}
+.verdict > span > span {
+  display: block;
+}
+/* White is settled. Grey is the part that still has to be met or known. */
+.hollow {
+  color: #82878d;
+}
+.recommendation {
+  margin-top: 16px;
+  max-width: 34ch;
+  font-size: clamp(21px, 2.2cqw, 29px);
+  font-weight: 400;
+  line-height: 1.22;
+  letter-spacing: -0.015em;
+  text-wrap: balance;
+}
+.recommendation[data-lead] {
+  max-width: 24ch;
+  font-size: clamp(30px, 5cqw, 64px);
+  line-height: 1.08;
+}
+.words {
+  transition: opacity 500ms;
+}
+/* While the Judge speaks, the line being read stands out. */
+.stage[data-speaking] .words {
+  opacity: 0.4;
+}
+.stage[data-speaking] .words[data-now] {
+  opacity: 1;
+}
+
+/* Everything is in place without animation; playing the scene only delays it. */
+.stage[data-scene="playing"] .judge {
+  animation: rise 1100ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.stage[data-scene="playing"] .witness {
+  animation: settle 1300ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.stage[data-scene="playing"] .cue {
+  animation: appear 600ms ease-out both;
+  animation-delay: var(--at);
+}
+.stage[data-scene="playing"] .verdict > span > span {
+  animation: lift 820ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation-delay: var(--at);
+}
+@keyframes rise {
+  from { opacity: 0; transform: translateY(56px); }
+}
+/* The specialists leave the table and take their places beside the bench. */
+@keyframes settle {
+  from { opacity: 1; transform: translate(var(--from-x), var(--from-y)); }
+}
+@keyframes appear {
+  from { opacity: 0; }
+}
+@keyframes lift {
+  from { transform: translateY(104%); }
+}
+
+/* ── The report ────────────────────────────────── */
+.report {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 72px 20px 96px;
+  font-size: 17px;
+  line-height: 1.6;
+}
+@media (min-width: 1024px) {
+  .report {
+    display: grid;
+    grid-template-columns: 190px minmax(0, 720px);
+    column-gap: 88px;
+    padding: 104px 32px 128px;
+  }
+  .contents {
+    position: sticky;
+    top: 40px;
+    align-self: start;
+  }
+}
+.report h2 {
+  font-size: clamp(28px, 3.3vw, 40px);
+  font-weight: 300;
+  line-height: 1.12;
+  letter-spacing: -0.03em;
+  text-wrap: balance;
+}
+.section {
+  margin-top: 88px;
+  scroll-margin-top: 32px;
+}
+.section > p {
+  max-width: 60ch;
+}
+.quiet {
+  color: #a1a1a1;
+}
+.rows > * {
+  border-top: 1px solid #262626;
+}
+.rows > *:last-child {
+  border-bottom: 1px solid #262626;
+}
+
+/* Disclosure: where a statement comes from. */
+.source > summary {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  min-height: 44px;
+  cursor: pointer;
+  list-style: none;
+  font-size: 15px;
+  color: #a1a1a1;
+}
+.source > summary::-webkit-details-marker {
+  display: none;
+}
+.source > summary:hover {
+  color: #f5f5f5;
+}
+.source > summary::after {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-2px) rotate(45deg);
+  transition: transform 200ms;
+}
+.source[open] > summary::after {
+  transform: translateY(2px) rotate(225deg);
+}
+
+/* Severity is read from size first, then the word. */
+.risk[data-severity="CRITICAL"] h4 { font-size: 30px; line-height: 1.15; }
+.risk[data-severity="HIGH"] h4 { font-size: 25px; line-height: 1.2; }
+.risk h4 {
+  font-size: 20px;
+  font-weight: 400;
+  line-height: 1.3;
+  letter-spacing: -0.012em;
+  text-wrap: balance;
+}
+.risk[data-severity="LOW"] h4 { font-size: 17px; }
+
+/* ── On to Futures ─────────────────────────────── */
+.futures {
+  position: relative;
+  overflow: hidden;
+  border-top: 1px solid #262626;
+  transition: opacity 450ms 100ms;
+}
+.futures path {
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+}
+.futures[data-seen] path {
+  stroke-dashoffset: 0;
+  transition: stroke-dashoffset 1500ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+.futures[data-leaving] {
+  opacity: 0;
+}
+.futures[data-leaving] svg {
+  transform: scale(1.5);
+  transform-origin: 0 50%;
+  transition: transform 550ms cubic-bezier(0.5, 0, 0.9, 0.5);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .stage *,
+  .futures,
+  .futures * {
+    animation: none !important;
+    transition: none !important;
+  }
+  .futures path {
+    stroke-dashoffset: 0;
+  }
+}

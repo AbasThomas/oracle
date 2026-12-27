@@ -1,5 +1,10 @@
 import type { ZodType } from "zod";
-import type { AIProvider, GenerateStructuredOptions } from "./types";
+import type {
+  AIProvider,
+  GenerateOptions,
+  GenerateStructuredOptions,
+  ProviderHealth,
+} from "./types";
 
 /**
  * Deterministic provider for local development and tests.
@@ -8,6 +13,17 @@ import type { AIProvider, GenerateStructuredOptions } from "./types";
  */
 export class MockProvider implements AIProvider {
   readonly name = "mock";
+
+  async generate(prompt: string, _options?: GenerateOptions): Promise<string> {
+    return `Mock provider response for: ${prompt.slice(0, 120)}`;
+  }
+
+  async *stream(prompt: string, options?: GenerateOptions): AsyncIterable<string> {
+    const text = await this.generate(prompt, options);
+    for (const word of text.split(" ")) {
+      yield `${word} `;
+    }
+  }
 
   async generateStructured<T>(
     _prompt: string,
@@ -30,6 +46,14 @@ export class MockProvider implements AIProvider {
     if (!result.success) {
       throw new Error(`Mock fixture failed schema validation: ${result.error.message}`);
     }
+    if (options.executionMeta) {
+      options.executionMeta.provider = this.name;
+      options.executionMeta.model = "mock";
+    }
     return result.data;
+  }
+
+  async healthCheck(): Promise<ProviderHealth> {
+    return { ok: true, detail: "deterministic mock" };
   }
 }

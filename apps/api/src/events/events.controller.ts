@@ -1,6 +1,5 @@
 import { Controller, Get, MessageEvent, Param, Sse } from '@nestjs/common';
-import { map, Observable } from 'rxjs';
-import type { AnalysisEvent } from '@oracle/contracts';
+import { map, merge, of, type Observable } from 'rxjs';
 import { CurrentUser, type AuthenticatedUser } from '../auth/decorators';
 import { PrismaService } from '../prisma/prisma.service';
 import { getOwnedAnalysis } from '../common/analysis-access';
@@ -21,34 +20,26 @@ export class EventsController {
     const analysis = await getOwnedAnalysis(this.prisma, user.id, analysisId);
 
     // Send an immediate snapshot so clients can recover state on reconnect.
-    const snapshot$ = new Observable<MessageEvent>((subscriber) => {
-      subscriber.next({
-        type: 'analysis.snapshot',
-        data: {
-          analysisId: analysis.id,
-          status: analysis.status,
-          currentStage: analysis.currentStage,
-          progress: analysis.progress,
-        },
-      });
+    const snapshot$ = of<MessageEvent>({
+      type: 'analysis.snapshot',
+      data: {
+        analysisId: analysis.id,
+        status: analysis.status,
+        currentStage: analysis.currentStage,
+        progress: analysis.progress,
+      },
     });
 
     const live$ = this.events.subscribe(analysisId).pipe(
       map(
-        (event: AnalysisEvent): MessageEvent => ({
+        (event): MessageEvent => ({
           type: event.type,
           data: event,
         })
       )
     );
 
-    return new Observable<MessageEvent>((subscriber) => {
-      const subSnapshot = snapshot$.subscribe(subscriber);
-      const subLive = live$.subscribe(subscriber);
-      return () => {
-        subSnapshot.unsubscribe();
-        subLive.unsubscribe();
-      };
-    });
+    // Merged rather than chained by hand, so the response closes when the stream ends.
+    return merge(snapshot$, live$);
   }
 }

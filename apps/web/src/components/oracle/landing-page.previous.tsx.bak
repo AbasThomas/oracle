@@ -1,0 +1,113 @@
+"use client";
+
+import Link from "next/link";
+import { useRef, useState } from "react";
+import { ArrowRight, Play, Volume2 } from "lucide-react";
+import { AgentOrb } from "./agent-orb";
+import { primeAudio, playPcm } from "@/lib/tts/speech-player";
+import kokoroEngine from "@/lib/tts/kokoro-client";
+import { agentVoiceId } from "@/lib/tts/speech-composer";
+
+const analysts = [
+  ["STRATEGIST", "Strategist", "Maps the decision space"],
+  ["SKEPTIC", "Skeptic", "Tests assumptions"],
+  ["RED_TEAM", "Red Team", "Finds failure modes"],
+  ["RESEARCHER", "Researcher", "Examines evidence"],
+  ["ADVOCATE", "Advocate", "Builds the strongest case"],
+  ["SIMULATOR", "Simulator", "Explores alternative futures"],
+];
+
+export function LandingPage() {
+  const [playing, setPlaying] = useState(false);
+  const [level, setLevel] = useState(0);
+  const [freq, setFreq] = useState<Uint8Array>();
+  const cancelRef = useRef<(() => void) | null>(null);
+
+  const playIntroduction = async () => {
+    if (playing) {
+      cancelRef.current?.();
+      return;
+    }
+    setPlaying(true);
+    try {
+      primeAudio();
+      await kokoroEngine.load();
+      const speech = "Every important decision creates a future. ORACLE helps you examine the possibilities before you choose.";
+      const result = await kokoroEngine.speak(agentVoiceId("ORACLE"), speech, { speed: 0.9 });
+      const handle = playPcm(result.pcm, result.sampleRate, (nextLevel, nextFreq) => {
+        setLevel(nextLevel);
+        setFreq(new Uint8Array(nextFreq));
+      });
+      cancelRef.current = handle.cancel;
+      await handle.done;
+    } catch {
+      // The visual remains complete when local TTS cannot initialize.
+    } finally {
+      cancelRef.current = null;
+      setLevel(0);
+      setFreq(undefined);
+      setPlaying(false);
+    }
+  };
+
+  return (
+    <main className="min-h-screen bg-[#080808] text-white">
+      <header className="mx-auto flex h-20 max-w-7xl items-center justify-between px-6 sm:px-10">
+        <Link href="/" className="font-mono text-xs font-medium tracking-[0.28em]">ORACLE</Link>
+        <nav className="hidden items-center gap-7 text-sm text-white/55 md:flex">
+          <a href="#method" className="hover:text-white">Method</a>
+          <a href="#agents" className="hover:text-white">Analysts</a>
+          <a href="#multiverse" className="hover:text-white">Multiverse</a>
+        </nav>
+        <Link href="/app" className="rounded-full border border-white/15 px-4 py-2 text-xs transition hover:bg-white hover:text-black">Open workspace</Link>
+      </header>
+
+      <section className="relative mx-auto grid min-h-[680px] max-w-7xl items-center gap-10 overflow-hidden px-6 py-14 sm:px-10 lg:grid-cols-[0.92fr_1.08fr] lg:py-20">
+        <div className="relative z-10 max-w-xl">
+          <p className="mb-6 font-mono text-[10px] uppercase tracking-[0.24em] text-white/40">Decision intelligence, with perspective</p>
+          <h1 className="font-serif text-[clamp(3.4rem,7vw,6.7rem)] leading-[0.91] tracking-[-0.045em]">See the future<br />inside a decision.</h1>
+          <p className="mt-7 max-w-md text-base leading-relaxed text-white/55">ORACLE convenes specialist perspectives to investigate the evidence, challenge the plan, and make the trade-offs visible before you commit.</p>
+          <div className="mt-9 flex flex-wrap items-center gap-3">
+            <Link href="/app" className="inline-flex items-center gap-2 rounded-full bg-white px-5 py-3 text-sm font-medium text-black transition hover:bg-white/90">Start an analysis <ArrowRight className="h-4 w-4" /></Link>
+            <a href="#method" className="rounded-full border border-white/15 px-5 py-3 text-sm text-white/75 transition hover:border-white/40">How ORACLE works</a>
+          </div>
+          <button onClick={() => void playIntroduction()} className="mt-9 inline-flex items-center gap-2 text-xs text-white/45 transition hover:text-white" aria-label={playing ? "Stop ORACLE introduction" : "Play ORACLE introduction"}>
+            <span className="flex h-8 w-8 items-center justify-center rounded-full border border-white/15">{playing ? <Volume2 className="h-3.5 w-3.5" /> : <Play className="ml-0.5 h-3.5 w-3.5" />}</span>
+            {playing ? "Playing analyst introduction" : "Hear ORACLE introduce itself"}
+          </button>
+        </div>
+
+        <div className="relative flex min-h-[420px] items-center justify-center lg:min-h-[600px]">
+          <div aria-hidden className="absolute h-[min(72vw,570px)] w-[min(72vw,570px)] rounded-full border border-white/[0.07]" />
+          <div aria-hidden className="absolute h-[min(57vw,450px)] w-[min(57vw,450px)] rounded-full border border-dashed border-white/[0.09]" />
+          <div className="relative rounded-full bg-white/[0.015] p-8 shadow-[0_30px_120px_rgba(255,255,255,0.05)]">
+            <AgentOrb agentType="ORACLE" state={playing ? "speaking" : "idle"} volume={playing ? level : undefined} audioData={playing ? freq : undefined} size={300} renderFullCloud />
+          </div>
+          <p className="absolute bottom-4 font-mono text-[10px] uppercase tracking-[0.2em] text-white/30">Analyst presence / live voice</p>
+        </div>
+      </section>
+
+      <section id="method" className="border-y border-white/[0.08] bg-[#0c0c0c] px-6 py-24 sm:px-10">
+        <div className="mx-auto max-w-7xl">
+          <p className="font-mono text-[10px] uppercase tracking-[0.24em] text-white/35">The investigation</p>
+          <div className="mt-10 grid gap-px bg-white/[0.08] md:grid-cols-4">
+            {["Investigate", "Challenge", "Decide", "Explore"].map((title, index) => (
+              <div key={title} className="bg-[#0c0c0c] p-7 sm:p-9"><span className="font-mono text-[10px] text-white/30">0{index + 1}</span><h2 className="mt-12 font-serif text-3xl">{title}</h2><p className="mt-3 text-sm leading-relaxed text-white/45">{["Specialists build a shared evidence base.", "The strongest claims meet credible objections.", "A judge delivers a reasoned recommendation.", "Change variables and inspect alternative branches."][index]}</p></div>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      <section id="agents" className="mx-auto max-w-7xl px-6 py-24 sm:px-10">
+        <p className="font-mono text-[10px] uppercase tracking-[0.24em] text-white/35">A considered room, not a single answer</p>
+        <div className="mt-7 flex flex-col justify-between gap-8 md:flex-row"><h2 className="max-w-xl font-serif text-5xl leading-none tracking-[-0.03em]">Meet the perspectives behind the verdict.</h2><p className="max-w-sm text-sm leading-relaxed text-white/45">Each specialist has a distinct mandate. Their work stays attributable, inspectable, and grounded in the evidence presented.</p></div>
+        <div className="mt-16 grid gap-x-8 gap-y-8 sm:grid-cols-2 lg:grid-cols-3">
+          {analysts.map(([id, name, role]) => <div key={id} className="flex items-center gap-5 border-t border-white/[0.1] pt-5"><AgentOrb agentType={id} state="idle" size={52} /><div><h3 className="text-sm font-medium">{name}</h3><p className="mt-1 text-xs text-white/45">{role}</p></div></div>)}
+        </div>
+      </section>
+
+      <section id="multiverse" className="border-t border-white/[0.08] px-6 py-24 sm:px-10"><div className="mx-auto grid max-w-7xl gap-10 lg:grid-cols-2"><div><p className="font-mono text-[10px] uppercase tracking-[0.24em] text-white/35">Multiverse</p><h2 className="mt-6 font-serif text-5xl leading-none tracking-[-0.03em]">One decision.<br />Several futures.</h2></div><div className="border-l border-white/[0.12] pl-7 text-base leading-relaxed text-white/55">Compare deterministic scenarios, expose the assumptions that move the result, and create alternative branches. ORACLE distinguishes calculated outcomes from the reasoning around them.</div></div></section>
+      <section className="border-t border-white/[0.08] px-6 py-24 text-center sm:px-10"><p className="font-mono text-[10px] uppercase tracking-[0.24em] text-white/35">Your next decision</p><h2 className="mt-6 font-serif text-5xl tracking-[-0.03em]">Make the future inspectable.</h2><Link href="/app" className="mt-9 inline-flex items-center gap-2 rounded-full bg-white px-5 py-3 text-sm font-medium text-black">Start exploring <ArrowRight className="h-4 w-4" /></Link></section>
+    </main>
+  );
+}

@@ -1,5 +1,6 @@
 import type { AgentType } from "@oracle/contracts";
-import { createAIProvider, createSearchProvider } from "../providers";
+import { createSearchProvider } from "../providers";
+import { createRoutedAIProvider } from "../router";
 import type { AIProvider, SearchProvider } from "../providers/types";
 import { AdvocateAgent } from "./advocate";
 import { BaseAgent } from "./base";
@@ -13,7 +14,7 @@ export function createSpecialistAgents(
   provider?: AIProvider,
   search?: SearchProvider
 ): Agent[] {
-  const ai = provider ?? createAIProvider();
+  const ai = provider ?? createRoutedAIProvider();
   const srch = search ?? createSearchProvider();
   return [
     new StrategistAgent(ai),

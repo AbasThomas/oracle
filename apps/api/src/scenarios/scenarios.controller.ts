@@ -22,7 +22,7 @@ export class ScenariosController {
 
   @Get('scenarios/:id')
   get(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string) {
-    return this.scenarios.get(user.id, id);
+    return this.scenarios.detail(user.id, id);
   }
 
   @Get('scenarios/:id/children')
@@ -33,6 +33,12 @@ export class ScenariosController {
   @Post('scenarios/:id/perspectives')
   perspectives(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string) {
     return this.scenarios.perspectives(user.id, id);
+  }
+
+  /** Opens a scenario into narrower futures. Safe to repeat. */
+  @Post('scenarios/:id/grow')
+  grow(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string) {
+    return this.scenarios.grow(user.id, id);
   }
 
   @Post('scenarios/:id/branches')

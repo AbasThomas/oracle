@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { AIProvider } from "./providers/types";
 import { simulatorFixture } from "./fixtures";
-import type { DecisionContext } from "./types";
+import type { AgentExecutionMeta, DecisionContext } from "./types";
 
 export const ScenarioTypeEnum = z.enum(["OPTIMISTIC", "BASELINE", "ADVERSE"]);
 
@@ -51,7 +51,8 @@ const BUSINESS_VARIABLES_HINT = `For measurable business-style decisions, "varia
 export class SimulatorAgent {
   constructor(private readonly provider: AIProvider) {}
 
-  async execute(input: SimulatorInput): Promise<ScenarioSet> {
+  async execute(input: SimulatorInput, meta?: AgentExecutionMeta): Promise<ScenarioSet> {
+    const execMeta = meta ?? {};
     const prompt = `You are the SIMULATOR agent in ORACLE. Generate plausible alternative futures for this decision. Produce exactly 3 scenarios: one OPTIMISTIC, one BASELINE, one ADVERSE.
 
 ## Decision
@@ -75,7 +76,10 @@ Respond with JSON: {"scenarios":[{"name","scenarioType","description","assumptio
 
     const result = normalizeScenarioSet(
       await this.provider.generateStructured(prompt, ScenarioSetSchema, {
-        model: process.env.MODEL_SIMULATOR ?? process.env.MODEL_SPECIALIST,
+        model: execMeta.model ?? process.env.MODEL_SIMULATOR ?? process.env.MODEL_SPECIALIST,
+        agentType: "SIMULATOR",
+        executionMeta: execMeta,
+        onFallback: execMeta.onFallback,
         system:
           "You are the SIMULATOR agent in ORACLE. You generate structured scenario drafts whose measurable variables will be evaluated by a deterministic simulation engine. You propose assumptions; you do not compute outcomes.",
         temperature: 0.5,

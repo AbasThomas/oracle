@@ -1,0 +1,399 @@
+.screen {
+  position: relative;
+  font-family: var(--font-landing), system-ui, sans-serif;
+  font-feature-settings: normal;
+  color: #f5f5f5;
+}
+.screen :is(a, button, input):focus-visible {
+  outline: 3px solid currentColor;
+  outline-offset: 4px;
+}
+
+/* The question is set like a headline and settles as it gets longer. */
+.question {
+  font-weight: 300;
+  letter-spacing: -0.04em;
+  line-height: 1.08;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+}
+.short {
+  font-size: clamp(2rem, min(9vw, 7.4svh), 4.25rem);
+}
+.medium {
+  font-size: clamp(1.6rem, min(6.4vw, 5svh), 2.75rem);
+}
+.long {
+  /* A whole paragraph is for reading. */
+  font-weight: 400;
+  font-size: clamp(1.15rem, 4.6vw, 1.5rem);
+  letter-spacing: -0.01em;
+  line-height: 1.4;
+}
+
+.long2 {
+  font-size: clamp(1.4rem, min(5.6vw, 4.4svh), 2.3rem);
+  line-height: 1.16;
+}
+
+.field {
+  display: block;
+  width: 100%;
+  max-height: 42svh;
+  resize: none;
+  background: transparent;
+  border-bottom: 1px solid currentColor;
+  padding: 0 0 16px;
+  caret-color: currentColor;
+  text-wrap: wrap;
+}
+.field:focus {
+  outline: none;
+}
+.field::placeholder {
+  color: currentColor;
+  opacity: 0.38;
+}
+
+/* ── ORACLE and the others ─────────────────────── */
+.room {
+  position: relative;
+  aspect-ratio: 1;
+  width: min(66vw, 32svh);
+}
+.seat {
+  position: absolute;
+  translate: -50% -50%;
+  transition:
+    left 700ms cubic-bezier(0.34, 1.5, 0.64, 1),
+    top 700ms cubic-bezier(0.34, 1.5, 0.64, 1),
+    transform 700ms cubic-bezier(0.34, 1.5, 0.64, 1),
+    opacity 200ms;
+}
+.host {
+  animation: popUp 780ms 150ms cubic-bezier(0.34, 1.7, 0.64, 1) both;
+}
+@keyframes popUp {
+  from { scale: 0; }
+}
+.room [data-socket] {
+  display: none;
+}
+.disc {
+  position: absolute;
+  inset: -9%;
+  border-radius: 50%;
+  background: #080808;
+}
+
+/* ── /app ──────────────────────────────────────── */
+.screen[data-tone] {
+  display: flex;
+  flex-direction: column;
+  min-height: 100svh;
+  overflow: clip;
+  background: #080808;
+  transition: color 300ms;
+}
+.screen[data-tone="bright"] {
+  color: #080808;
+}
+.screen[data-tone] > header {
+  background: transparent;
+}
+/* The light opens from ORACLE once it has heard enough. */
+.flood {
+  position: absolute;
+  left: calc(50% - 40vmax);
+  top: calc(26svh - 40vmax);
+  width: 80vmax;
+  height: 80vmax;
+  border-radius: 50%;
+  background: #f5f5f5;
+  /* A scaled disc runs on the graphics card; a clip would repaint the page every frame. */
+  transform: scale(0);
+  transition: transform 1000ms cubic-bezier(0.6, 0, 0.3, 1);
+}
+.screen[data-tone="bright"] .flood {
+  transform: scale(6);
+}
+.table {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 3svh;
+  padding: 8px 20px 32px;
+}
+.seatRoom {
+  display: flex;
+  justify-content: center;
+}
+.talk {
+  min-width: 0;
+}
+.says {
+  min-height: 1.3em;
+  margin-bottom: 2.6svh;
+  font-size: clamp(20px, 2vw, 30px);
+  font-weight: 400;
+  line-height: 1.25;
+}
+.count {
+  margin-bottom: 2.4svh;
+  font-size: 18px;
+  font-weight: 400;
+}
+.reply {
+  margin-top: 4svh;
+  font-size: clamp(20px, 2vw, 28px);
+  font-weight: 400;
+  line-height: 1.3;
+}
+.pill {
+  min-height: 52px;
+  border-radius: 99px;
+  background: #f5f5f5;
+  color: #080808;
+  padding: 0 32px;
+  font-size: 18px;
+  font-weight: 500;
+  transition: transform 260ms cubic-bezier(0.34, 1.6, 0.64, 1), background 300ms, color 300ms;
+}
+.pill:not(:disabled):hover {
+  transform: scale(1.05);
+}
+.pill:active {
+  transform: scale(0.96);
+}
+.screen[data-tone="bright"] .pill {
+  background: #080808;
+  color: #f5f5f5;
+}
+.plain {
+  min-height: 48px;
+  font-size: 17px;
+  font-weight: 400;
+  text-decoration: underline;
+  text-decoration-thickness: 2px;
+  text-decoration-color: rgba(128, 128, 128, 0.5);
+  text-underline-offset: 5px;
+}
+.plain:hover {
+  text-decoration-color: currentColor;
+}
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 26px;
+  margin-top: 26px;
+  visibility: hidden;
+  opacity: 0;
+  transform: translateY(14px);
+  transition: opacity 260ms, transform 420ms cubic-bezier(0.34, 1.6, 0.64, 1), visibility 260ms;
+}
+.actions[data-on] {
+  visibility: visible;
+  opacity: 1;
+  transform: none;
+}
+.objective {
+  max-width: 58ch;
+  margin-top: 20px;
+  font-size: 18px;
+  line-height: 1.5;
+}
+.assuming {
+  max-width: 760px;
+  margin-top: 34px;
+}
+.assuming h2 {
+  font-size: 18px;
+  font-weight: 500;
+}
+.assuming ul {
+  margin-top: 8px;
+}
+.assuming li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  overflow: hidden;
+  border-top: 1px solid rgba(8, 8, 8, 0.35);
+  font-size: 18px;
+  line-height: 1.35;
+}
+.assuming li span {
+  padding: 13px 0;
+}
+.assuming li button {
+  flex-shrink: 0;
+  min-height: 48px;
+  font-size: 16px;
+  font-weight: 500;
+}
+.assuming li button:hover {
+  text-decoration: line-through;
+}
+.assuming li:has(button:hover) span {
+  text-decoration: line-through;
+  text-decoration-thickness: 2px;
+}
+.problem {
+  margin-top: 22px;
+  font-size: 17px;
+  font-weight: 500;
+}
+
+/* Earlier decisions, waiting along the bottom. */
+.shelf {
+  position: relative;
+  padding: 0 20px 24px;
+  animation: arrive 500ms 500ms ease-out both;
+}
+@keyframes arrive {
+  from { opacity: 0; }
+}
+.shelf h2 {
+  margin-bottom: 10px;
+  font-size: 17px;
+  color: #a1a1a1;
+}
+.shelf > div > * {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-height: 52px;
+  justify-content: center;
+  border-top: 1px solid #3a3a3a;
+  padding: 12px 0;
+  text-align: left;
+  font-size: 18px;
+  font-weight: 400;
+  line-height: 1.25;
+  transition: padding 320ms cubic-bezier(0.22, 1, 0.36, 1), background 200ms, color 200ms;
+}
+.shelf > div > * > span:last-child:not(:first-child) {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 15px;
+  opacity: 0.7;
+}
+.shelf > div > *:is(:hover, :focus-visible) {
+  background: #f5f5f5;
+  color: #080808;
+  padding-inline: 18px;
+}
+
+.curtain {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  pointer-events: none;
+}
+.curtain span {
+  flex: 1;
+  margin-right: -1px;
+  transform: translateY(101%);
+  transition: transform 760ms cubic-bezier(0.65, 0, 0.25, 1);
+  transition-delay: calc(var(--i) * 80ms);
+}
+.screen[data-phase="starting"] .curtain span {
+  transform: none;
+}
+.letIn {
+  position: fixed;
+  inset: 0;
+  z-index: 51;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  text-align: center;
+  font-size: clamp(40px, 7.4vw, 118px);
+  font-weight: 300;
+  line-height: 1;
+  letter-spacing: -0.045em;
+  color: #080808;
+  animation: arrive 200ms 700ms both;
+}
+
+@media (min-width: 1024px) {
+  .short {
+    font-size: clamp(2.8rem, min(5.6vw, 10.5svh), 6.2rem);
+    line-height: 1.02;
+    letter-spacing: -0.045em;
+  }
+  .medium {
+    font-size: clamp(1.9rem, min(3.6vw, 6.4svh), 3.6rem);
+  }
+  .long2 {
+    font-size: clamp(1.7rem, min(2.8vw, 5svh), 2.7rem);
+  }
+  .room {
+    width: min(40vw, 68svh);
+  }
+  .table {
+    display: grid;
+    grid-template-columns: 1.35fr 1fr;
+    align-items: center;
+    gap: 5vw;
+    padding: 0 44px 28px;
+  }
+  .seatRoom {
+    position: sticky;
+    top: 90px;
+    order: 2;
+    align-self: center;
+  }
+  .flood {
+    left: calc(78% - 40vmax);
+    top: calc(46svh - 40vmax);
+  }
+  .shelf {
+    padding: 0 44px 32px;
+  }
+  .shelf > div > * {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    gap: 32px;
+    font-size: 20px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .screen *,
+  .flood {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+/* Sign in and sign up fields */
+.input {
+  border-bottom: 1px solid rgba(255, 255, 255, 0.4);
+  border-radius: 0;
+  background: transparent;
+  color: #fff;
+  caret-color: #fff;
+  transition: border-color 200ms ease;
+}
+.screen .input:focus-visible {
+  outline: none;
+  border-color: #fff;
+  box-shadow: 0 1px 0 #fff;
+}
+.input[aria-invalid="true"] {
+  border-color: #fff;
+  border-bottom-style: dashed;
+}
+/* Browsers paint saved logins pale blue; keep them on the page's black. */
+.input:autofill {
+  -webkit-text-fill-color: #fff;
+  box-shadow: inset 0 0 0 100px #080808;
+}

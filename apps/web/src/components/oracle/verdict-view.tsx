@@ -1,745 +1,659 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import { motion, AnimatePresence } from "motion/react";
-import { AGENT_META, AGENT_ORDER, type AgentExecution, type Verdict } from "@/lib/oracle";
-import { agentColor, agentColorAlpha } from "@/lib/agent-colors";
-import { AgentGlyph } from "./agent-glyph";
-import { ORACLE_EASE } from "./motion-primitives";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { agentColor } from "@/lib/agent-colors";
+import { agentLabel, displayText } from "@/lib/narration";
 import {
-  ArrowRight,
-  ChevronDown,
-  MessageSquare,
-  Minus,
-  Plus,
-} from "lucide-react";
+  displayDecisionTitle,
+  type Analysis,
+  type VerdictAction,
+  type VerdictCondition,
+  type VerdictPoint,
+  type VerdictRisk,
+  type VerdictSource,
+} from "@/lib/oracle";
+import {
+  CLASSIFICATION,
+  draftFromAssumption,
+  draftFromCondition,
+  type Exchange,
+  type Position,
+  type Trace,
+  type VerdictReport,
+} from "@/lib/verdict";
+import type { VoiceSession } from "@/lib/voice-session";
+import type { FutureDraft } from "./futures-view";
+import { VerdictReveal } from "./verdict-reveal";
+import styles from "./verdict.module.css";
 
-// ─── Verdict classification ───────────────────────────────────────────────────
-
-type VerdictClass =
-  | "proceed"
-  | "proceed-conditions"
-  | "reconsider"
-  | "do-not-proceed"
-  | "insufficient";
-
-const VERDICT_MAP: { re: RegExp; cls: VerdictClass; label: string }[] = [
-  { re: /proceed with conditions|proceed, but|conditional/i,     cls: "proceed-conditions", label: "Conditional"         },
-  { re: /do not proceed|don't proceed|inadvisable|reject/i,      cls: "do-not-proceed",     label: "Do not proceed"     },
-  { re: /reconsider|significant changes|major revision|rethink/i,cls: "reconsider",         label: "Reconsider"         },
-  { re: /insufficient evidence|not enough|inconclusive/i,        cls: "insufficient",       label: "Inconclusive"       },
-  { re: /proceed|move forward|strong case|recommended/i,         cls: "proceed",            label: "Proceed"            },
-];
-
-function classify(summary: string, assessment: string) {
-  const text = `${summary} ${assessment}`;
-  return VERDICT_MAP.find((v) => v.re.test(text)) ?? VERDICT_MAP[0];
+interface Props {
+  analysis: Analysis;
+  report: VerdictReport;
+  decidedAt?: string;
+  voice: VoiceSession;
+  /** Names of the futures that exist so far. Empty while they are being modelled. */
+  futures: { id: string; name: string }[];
+  futuresPending: boolean;
+  onStage: (stage: "investigate" | "debate" | "futures") => void;
+  onTest: (draft: FutureDraft) => void;
+  onAsk: (question: string) => void;
 }
-
-// Monochromatic: verdict type only changes border weight, not color
-const VERDICT_BORDER: Record<VerdictClass, string> = {
-  "proceed":            "rgba(255,255,255,0.35)",
-  "proceed-conditions": "rgba(255,255,255,0.18)",
-  "reconsider":         "rgba(255,255,255,0.12)",
-  "do-not-proceed":     "rgba(255,255,255,0.08)",
-  "insufficient":       "rgba(255,255,255,0.06)",
-};
-
-// ─── Agent stance heuristic ───────────────────────────────────────────────────
-
-type Stance = "favorable" | "cautious" | "high-risk" | "mixed" | "conditional" | "presiding";
-
-const AGENT_STANCE: Record<string, { stance: Stance; label: string }> = {
-  STRATEGIST: { stance: "favorable",   label: "Favorable"    },
-  SKEPTIC:    { stance: "cautious",    label: "Cautious"     },
-  RED_TEAM:   { stance: "high-risk",   label: "High risk"    },
-  RESEARCHER: { stance: "mixed",       label: "Mixed"        },
-  ADVOCATE:   { stance: "favorable",   label: "Favorable"    },
-  SIMULATOR:  { stance: "conditional", label: "Conditional"  },
-  JUDGE:      { stance: "presiding",   label: "Presiding"    },
-};
-
-// ─── Section nav items ────────────────────────────────────────────────────────
-
-const NAV_ITEMS = [
-  { id: "verdict",    label: "Verdict"    },
-  { id: "reasoning",  label: "Reasoning"  },
-  { id: "agents",     label: "Agents"     },
-  { id: "risks",      label: "Risks"      },
-  { id: "conditions", label: "Conditions" },
-  { id: "actions",    label: "Actions"    },
-];
-
-// ─── Small shared primitives ──────────────────────────────────────────────────
-
-function Divider({ className = "" }: { className?: string }) {
-  return <div className={`h-px w-full bg-white/[0.07] ${className}`} />;
-}
-
-function SectionHead({
-  id,
-  index,
-  title,
-  subtitle,
-}: {
-  id: string;
-  index: string;
-  title: string;
-  subtitle?: string;
-}) {
-  return (
-    <div id={id} className="mb-7 scroll-mt-16">
-      <div className="flex items-baseline gap-3">
-        <span className="font-mono text-[10px] text-white/22">{index}</span>
-        <h2 className="font-mono text-[11px] uppercase tracking-[0.2em] text-white/45">{title}</h2>
-        <span className="h-px flex-1 bg-white/[0.06]" />
-      </div>
-      {subtitle && (
-        <p className="mt-2 text-[13px] text-white/35 pl-7">{subtitle}</p>
-      )}
-    </div>
-  );
-}
-
-// ─── Expandable reasoning item ────────────────────────────────────────────────
-
-function ReasoningItem({
-  text,
-  index,
-  delay,
-  markerColor,
-}: {
-  text: string;
-  index: number;
-  delay: number;
-  markerColor: string;
-}) {
-  return (
-    <motion.div
-      initial={{ opacity: 0, y: 5 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.28, delay, ease: ORACLE_EASE }}
-      className="flex gap-4 border-b border-white/[0.05] py-4 last:border-0"
-    >
-      <span
-        className="mt-[8px] h-1.5 w-1.5 shrink-0 rounded-full"
-        style={{ background: markerColor }}
-      />
-      <p className="text-[14.5px] leading-[1.78] text-white/80">{text}</p>
-    </motion.div>
-  );
-}
-
-// ─── Expandable group ─────────────────────────────────────────────────────────
-
-function ReasoningGroup({
-  title,
-  items,
-  markerColor,
-  defaultOpen = false,
-  delay = 0,
-}: {
-  title: string;
-  items: string[] | null;
-  markerColor: string;
-  defaultOpen?: boolean;
-  delay?: number;
-}) {
-  const [open, setOpen] = useState(defaultOpen);
-  if (!items || items.length === 0) return null;
-  return (
-    <motion.div
-      initial={{ opacity: 0, y: 8 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.35, delay, ease: ORACLE_EASE }}
-      className="rounded-xl border border-white/[0.07] overflow-hidden"
-    >
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        className="flex w-full items-center justify-between gap-4 px-5 py-4 text-left transition-colors hover:bg-white/[0.02]"
-      >
-        <div className="flex items-center gap-3">
-          <span className="h-1.5 w-1.5 rounded-full" style={{ background: markerColor }} />
-          <span className="text-[13.5px] font-medium text-white/80">{title}</span>
-        </div>
-        <div className="flex items-center gap-2.5">
-          <span className="font-mono text-[10px] text-white/25">{items.length}</span>
-          <ChevronDown
-            className="h-4 w-4 text-white/30 transition-transform duration-200"
-            style={{ transform: open ? "rotate(180deg)" : "rotate(0deg)" }}
-          />
-        </div>
-      </button>
-
-      <AnimatePresence initial={false}>
-        {open && (
-          <motion.div
-            initial={{ height: 0 }}
-            animate={{ height: "auto" }}
-            exit={{ height: 0 }}
-            transition={{ duration: 0.22, ease: ORACLE_EASE }}
-            className="overflow-hidden"
-          >
-            <Divider />
-            <div className="px-5">
-              {items.map((item, i) => (
-                <ReasoningItem
-                  key={i}
-                  text={item}
-                  index={i}
-                  delay={i * 0.04}
-                  markerColor={markerColor}
-                />
-              ))}
-            </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
-    </motion.div>
-  );
-}
-
-// ─── Risk item ────────────────────────────────────────────────────────────────
-
-function RiskItem({ risk, index, delay }: { risk: string; index: number; delay: number }) {
-  const [open, setOpen] = useState(false);
-  const rtColor = agentColor("RED_TEAM");
-
-  // Heuristic: first sentence is the title, rest is detail
-  const dot = risk.indexOf(". ");
-  const title  = dot > 0 ? risk.slice(0, dot + 1) : risk;
-  const detail = dot > 0 ? risk.slice(dot + 2) : null;
-
-  return (
-    <motion.div
-      initial={{ opacity: 0, x: -4 }}
-      animate={{ opacity: 1, x: 0 }}
-      transition={{ duration: 0.28, delay, ease: ORACLE_EASE }}
-      className="border-b border-white/[0.06] last:border-0"
-    >
-      <button
-        type="button"
-        onClick={() => detail && setOpen((v) => !v)}
-        className={`flex w-full items-start gap-4 py-4 text-left ${detail ? "cursor-pointer" : "cursor-default"}`}
-      >
-        <div className="mt-1 flex shrink-0 items-center gap-3">
-          <span
-            className="font-mono text-[10px] text-white/25"
-          >
-            {String(index).padStart(2, "0")}
-          </span>
-          <span
-            className="h-1.5 w-1.5 rounded-full"
-            style={{ background: agentColorAlpha("RED_TEAM", 0.65) }}
-          />
-        </div>
-        <div className="min-w-0 flex-1">
-          <p className="text-[14.5px] leading-[1.7] text-white/85">{title}</p>
-        </div>
-        {detail && (
-          <ChevronDown
-            className="mt-1 h-4 w-4 shrink-0 text-white/25 transition-transform duration-200"
-            style={{ transform: open ? "rotate(180deg)" : "rotate(0deg)" }}
-          />
-        )}
-      </button>
-
-      <AnimatePresence initial={false}>
-        {open && detail && (
-          <motion.div
-            initial={{ height: 0, opacity: 0 }}
-            animate={{ height: "auto", opacity: 1 }}
-            exit={{ height: 0, opacity: 0 }}
-            transition={{ duration: 0.2, ease: ORACLE_EASE }}
-            className="overflow-hidden pb-4 pl-16"
-          >
-            <p className="text-[13.5px] leading-[1.75] text-white/55">{detail}</p>
-          </motion.div>
-        )}
-      </AnimatePresence>
-    </motion.div>
-  );
-}
-
-// ─── Assumption / condition item ──────────────────────────────────────────────
-
-function ConditionItem({
-  text,
-  index,
-  delay,
-  onExplore,
-}: {
-  text: string;
-  index: number;
-  delay: number;
-  onExplore?: () => void;
-}) {
-  return (
-    <motion.div
-      initial={{ opacity: 0, y: 4 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.28, delay, ease: ORACLE_EASE }}
-      className="group flex items-start gap-4 border-b border-white/[0.06] py-4 last:border-0"
-    >
-      <span className="mt-1 shrink-0 font-mono text-[10px] text-white/22">
-        {String(index).padStart(2, "0")}
-      </span>
-      <p className="flex-1 text-[14px] leading-[1.75] text-white/70">{text}</p>
-      {onExplore && (
-        <button
-          type="button"
-          onClick={onExplore}
-          title="Explore this assumption"
-          className="mt-0.5 shrink-0 rounded-lg border border-white/[0.07] p-1.5 text-white/20 opacity-0 transition-all hover:border-white/18 hover:text-white/55 group-hover:opacity-100"
-        >
-          <MessageSquare className="h-3 w-3" />
-        </button>
-      )}
-    </motion.div>
-  );
-}
-
-// ─── Sticky section nav ───────────────────────────────────────────────────────
-
-function SectionNav({ activeSection }: { activeSection: string }) {
-  const scrollTo = (id: string) => {
-    document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
-  };
-  return (
-    <div className="sticky top-0 z-20 flex items-center gap-0.5 overflow-x-auto border-b border-white/[0.06] bg-black/95 px-6 py-2 backdrop-blur-sm sm:px-10">
-      {NAV_ITEMS.map((item) => (
-        <button
-          key={item.id}
-          type="button"
-          onClick={() => scrollTo(item.id)}
-          className={`shrink-0 rounded-full px-3 py-1 font-mono text-[10px] uppercase tracking-[0.1em] transition-colors ${
-            activeSection === item.id
-              ? "bg-white/[0.08] text-white/80"
-              : "text-white/30 hover:text-white/60"
-          }`}
-        >
-          {item.label}
-        </button>
-      ))}
-    </div>
-  );
-}
-
-// ─── Main component ───────────────────────────────────────────────────────────
 
 export function VerdictView({
-  verdict,
-  executions,
-  onExploreFutures,
-  onChallenge,
-}: {
-  verdict: Verdict;
-  executions: AgentExecution[];
-  onExploreFutures: () => void;
-  onChallenge: () => void;
-}) {
-  const [activeSection, setActiveSection] = useState("verdict");
-  const containerRef = useRef<HTMLDivElement>(null);
+  analysis,
+  report,
+  decidedAt,
+  voice,
+  futures,
+  futuresPending,
+  onStage,
+  onTest,
+  onAsk,
+}: Props) {
+  const page = useRef<HTMLDivElement>(null);
+  const reading = useRef<HTMLDivElement>(null);
+  const name = report.classification ? CLASSIFICATION[report.classification].name : null;
+  const { trace } = report;
+  const openPoints = report.exchanges.filter((e) => !e.settled);
+  const test = futures.length > 0 ? onTest : null;
 
-  // Track which section is in view for the nav highlight
-  useEffect(() => {
-    const observer = new IntersectionObserver(
-      (entries) => {
-        const visible = entries.filter((e) => e.isIntersecting);
-        if (visible.length > 0) {
-          // Pick the entry with the highest intersection ratio
-          const top = visible.reduce((a, b) =>
-            a.intersectionRatio > b.intersectionRatio ? a : b,
-          );
-          setActiveSection(top.target.id);
-        }
-      },
-      { threshold: 0.3, rootMargin: "-60px 0px -40% 0px" },
-    );
-    NAV_ITEMS.forEach(({ id }) => {
-      const el = document.getElementById(id);
-      if (el) observer.observe(el);
+  const sections = [
+    { id: "for", label: "The case for", show: report.strengths.length > 0 },
+    { id: "against", label: "The case against", show: report.weaknesses.length > 0 || report.exchanges.length > 0 },
+    { id: "assumptions", label: "What it depends on", show: report.assumptions.length > 0 || report.questions.length > 0 },
+    { id: "positions", label: "Where each agent stands", show: report.positions.length > 0 },
+    { id: "risks", label: "Risks", show: report.risks.length > 0 },
+    { id: "change", label: "What would change it", show: report.conditions.length > 0 },
+    { id: "actions", label: "What to do next", show: report.actions.length > 0 },
+  ].filter((s) => s.show);
+  const shows = (id: string) => sections.some((s) => s.id === id);
+  const current = useCurrentSection(page, sections.map((s) => s.id).join());
+
+  const scrollTo = (el: Element | null | undefined) =>
+    el?.scrollIntoView({
+      behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+      block: "start",
     });
-    return () => observer.disconnect();
-  }, []);
 
-  const { cls, label: verdictLabel } = classify(verdict.summary, verdict.assessment);
-  const verdictBorder = VERDICT_BORDER[cls];
-  const completedExecs = executions.filter((e) => e.status === "COMPLETED");
-  const specialistExecs = completedExecs.filter((e) => e.agentType !== "JUDGE");
-
-  const totalFindings =
-    (verdict.strengths?.length ?? 0) +
-    (verdict.weaknesses?.length ?? 0) +
-    (verdict.risks?.length ?? 0) +
-    (verdict.opportunities?.length ?? 0);
-  const criticalRisks = verdict.risks?.length ?? 0;
-
-  const hasReasoning =
-    (verdict.strengths?.length ?? 0) > 0 ||
-    (verdict.weaknesses?.length ?? 0) > 0 ||
-    (verdict.opportunities?.length ?? 0) > 0;
+  const source = (sources: VerdictSource[]) => <Sources traces={trace(sources)} onAsk={onAsk} />;
 
   return (
-    <div ref={containerRef} className="flex h-full flex-col overflow-y-auto bg-black text-white">
+    <div ref={page} className={styles.page} tabIndex={-1}>
+      <VerdictReveal
+        analysisId={analysis.id}
+        report={report}
+        executions={analysis.agentExecutions ?? []}
+        voice={voice}
+        onRead={() => scrollTo(reading.current)}
+      />
 
-      {/* Sticky section navigator */}
-      <SectionNav activeSection={activeSection} />
+      <div ref={reading} className="border-t border-border">
+        <article className={styles.report}>
+          <nav aria-label="In this report" className={`${styles.contents} hidden lg:block`}>
+            <ul className="space-y-1">
+              {sections.map((s) => (
+                <li key={s.id}>
+                  <button
+                    type="button"
+                    onClick={() => scrollTo(document.getElementById(`verdict-${s.id}`))}
+                    aria-current={current === s.id ? "true" : undefined}
+                    className={`min-h-[36px] text-left text-[15px] leading-snug transition-colors hover:text-foreground ${
+                      current === s.id ? "text-white" : "text-secondary"
+                    }`}
+                  >
+                    {s.label}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </nav>
 
-      <div className="mx-auto w-full max-w-[1180px] px-6 pb-0 sm:px-10">
-
-        {/* ══ HERO — full width ═══════════════════════════════════════════ */}
-        <motion.section
-          id="verdict"
-          initial={{ opacity: 0, y: 24 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.6, ease: ORACLE_EASE }}
-          className="border-b border-white/[0.07] pb-14 pt-12"
-        >
-          {/* Judge attribution */}
-          <div className="mb-6 flex items-center gap-3">
-            <AgentGlyph agentType="JUDGE" size={22} completed />
-            <span className="font-mono text-[10px] uppercase tracking-[0.22em] text-white/30">
-              Judge · Final assessment
-            </span>
-          </div>
-
-          {/* Verdict classification */}
-          <div className="mb-5">
-            <span
-              className="inline-block rounded-full border px-4 py-1.5 font-mono text-[11px] uppercase tracking-[0.18em] text-white/85"
-              style={{ borderColor: verdictBorder }}
-            >
-              {verdictLabel}
-            </span>
-          </div>
-
-          {/* Two-col: headline left, stats right */}
-          <div className="flex flex-col gap-8 lg:flex-row lg:items-start lg:gap-14">
-            <div className="min-w-0 flex-1">
-              <h1 className="font-serif text-[clamp(2rem,4vw,3rem)] font-normal leading-[1.1] tracking-[-0.02em] text-white">
-                {verdict.summary}
-              </h1>
-              <p className="mt-5 max-w-2xl text-[16px] leading-[1.82] text-white/55">
-                {verdict.assessment}
+          <div className="min-w-0">
+            <header>
+              <p className={styles.quiet}>You asked</p>
+              <h2 className="mt-1">{displayDecisionTitle(analysis.decision.title)}</h2>
+              <p className="mt-6 text-xl leading-snug">
+                {name && <strong className="font-semibold">{name}. </strong>}
+                {report.recommendation}
               </p>
-
-              {/* CTAs */}
-              <div className="mt-8 flex flex-wrap items-center gap-3">
-                <button
-                  onClick={onExploreFutures}
-                  className="inline-flex items-center gap-2 rounded-lg bg-white px-5 py-2.5 text-[13px] font-medium text-black transition hover:opacity-90"
-                >
-                  Explore the Multiverse
-                  <ArrowRight className="h-4 w-4" />
-                </button>
-                <button
-                  onClick={onChallenge}
-                  className="rounded-lg border border-white/10 px-5 py-2.5 text-[13px] text-white/55 transition hover:border-white/20 hover:text-white/85"
-                >
-                  Challenge verdict
-                </button>
-              </div>
-            </div>
-
-            {/* Stats cluster */}
-            <div className="flex flex-row gap-8 lg:flex-col lg:gap-6 lg:pt-1">
-              {totalFindings > 0 && (
-                <StatBlock value={totalFindings} label="Findings reviewed" />
-              )}
-              {criticalRisks > 0 && (
-                <StatBlock value={criticalRisks} label="Critical risks" />
-              )}
-              <StatBlock value={completedExecs.length} label="Agents contributed" />
-            </div>
-          </div>
-        </motion.section>
-
-        {/* ══ TWO-COLUMN REPORT BODY ══════════════════════════════════════ */}
-        <div className="grid gap-x-14 pb-16 pt-12 lg:grid-cols-[1fr_320px]">
-
-          {/* ── MAIN COLUMN ─────────────────────────────────────────────── */}
-          <div className="min-w-0 space-y-14">
-
-            {/* 01 Reasoning */}
-            {hasReasoning && (
-              <section>
-                <SectionHead
-                  id="reasoning"
-                  index="01"
-                  title="The reasoning"
-                  subtitle="What the evidence supports, what it challenges, and what remains open."
-                />
-                <div className="space-y-3">
-                  <ReasoningGroup
-                    title="Supporting the decision"
-                    items={verdict.strengths}
-                    markerColor="rgba(255,255,255,0.55)"
-                    defaultOpen
-                    delay={0.08}
-                  />
-                  <ReasoningGroup
-                    title="Working against it"
-                    items={verdict.weaknesses}
-                    markerColor="rgba(255,255,255,0.3)"
-                    delay={0.12}
-                  />
-                  <ReasoningGroup
-                    title="Opportunities identified"
-                    items={verdict.opportunities}
-                    markerColor="rgba(255,255,255,0.4)"
-                    delay={0.16}
-                  />
-                </div>
-              </section>
-            )}
-
-            {/* 03 Critical risks */}
-            {verdict.risks && verdict.risks.length > 0 && (
-              <section>
-                <SectionHead
-                  id="risks"
-                  index="03"
-                  title="Critical risks"
-                  subtitle="What could cause this decision to fail."
-                />
-                <div>
-                  {verdict.risks.map((risk, i) => (
-                    <RiskItem key={i} risk={risk} index={i + 1} delay={0.04 + i * 0.05} />
-                  ))}
-                </div>
-              </section>
-            )}
-
-            {/* 04 Conditions */}
-            {verdict.unresolvedAssumptions && verdict.unresolvedAssumptions.length > 0 && (
-              <section>
-                <SectionHead
-                  id="conditions"
-                  index="04"
-                  title="What would change this verdict"
-                  subtitle="If any of these assumptions are resolved, the Judge's recommendation may shift."
-                />
-                <div>
-                  {verdict.unresolvedAssumptions.map((item, i) => (
-                    <ConditionItem
-                      key={i}
-                      text={item}
-                      index={i + 1}
-                      delay={0.04 + i * 0.04}
-                      onExplore={onChallenge}
-                    />
-                  ))}
-                </div>
-              </section>
-            )}
-
-            {/* 05 Recommended actions */}
-            {verdict.recommendations && verdict.recommendations.length > 0 && (
-              <section>
-                <SectionHead
-                  id="actions"
-                  index="05"
-                  title="Recommended next steps"
-                  subtitle="A practical route forward based on the evidence reviewed."
-                />
-                <div>
-                  {verdict.recommendations.map((r, i) => (
-                    <motion.div
-                      key={i}
-                      initial={{ opacity: 0, y: 5 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      transition={{ duration: 0.28, delay: 0.04 + i * 0.04, ease: ORACLE_EASE }}
-                      className="flex gap-5 border-b border-white/[0.06] py-4 last:border-0"
-                    >
-                      <span className="mt-0.5 shrink-0 font-mono text-[11px] text-white/22">
-                        {String(i + 1).padStart(2, "0")}
-                      </span>
-                      <p className="text-[14.5px] leading-[1.78] text-white/85">{r}</p>
-                    </motion.div>
-                  ))}
-                </div>
-              </section>
-            )}
-          </div>
-
-          {/* ── SECONDARY COLUMN ──────────────────────────────────────────
-               Sticky on desktop while user scrolls the main column.
-               On mobile, falls between Reasoning and Risks.               */}
-          <div className="order-first lg:order-none">
-            <div className="lg:sticky lg:top-14 lg:max-h-[calc(100vh-5rem)] lg:overflow-y-auto">
-
-              {/* 02 Agent positions */}
-              <section id="agents" className="mb-10 scroll-mt-16">
-                <div className="mb-5 flex items-baseline gap-3">
-                  <span className="font-mono text-[10px] text-white/22">02</span>
-                  <span className="font-mono text-[11px] uppercase tracking-[0.2em] text-white/45">Agent positions</span>
-                </div>
-
-                {/* Specialist list */}
-                <div className="space-y-1">
-                  {specialistExecs.map((exec, i) => {
-                    const position = AGENT_STANCE[exec.agentType];
-                    if (!position) return null;
-                    const color = agentColor(exec.agentType);
-                    return (
-                      <motion.div
-                        key={exec.id}
-                        initial={{ opacity: 0, x: 6 }}
-                        animate={{ opacity: 1, x: 0 }}
-                        transition={{ duration: 0.25, delay: 0.06 + i * 0.04, ease: ORACLE_EASE }}
-                        className="flex items-center gap-3 rounded-lg px-3 py-2.5 transition-colors hover:bg-white/[0.03]"
-                      >
-                        <AgentGlyph agentType={exec.agentType} size={16} completed />
-                        <span className="flex-1 text-[13px] text-white/70">
-                          {AGENT_META[exec.agentType]?.label ?? exec.agentType}
-                        </span>
-                        <span
-                          className="font-mono text-[10px] uppercase tracking-[0.1em]"
-                          style={{ color: agentColorAlpha(exec.agentType, 0.65) }}
-                        >
-                          {position.label}
-                        </span>
-                      </motion.div>
-                    );
-                  })}
-                </div>
-
-                {/* Judge — separated */}
-                {completedExecs.find((e) => e.agentType === "JUDGE") && (
-                  <div className="mt-3 rounded-xl border border-white/[0.1] bg-[#0D0D0D] px-4 py-3">
-                    <div className="flex items-center gap-3">
-                      <AgentGlyph agentType="JUDGE" size={16} completed />
-                      <span className="flex-1 text-[13px] text-white">Judge</span>
-                      <span className="font-mono text-[10px] uppercase tracking-[0.1em] text-white/50">
-                        Presiding
-                      </span>
-                    </div>
-                    <p className="mt-2 text-[12px] leading-relaxed text-white/40">
-                      Synthesised all specialist inputs to reach this verdict.
-                    </p>
+              <p className={`${styles.quiet} mt-4 max-w-[60ch]`}>{report.basis}</p>
+              <dl className={`${styles.quiet} mt-4 flex flex-wrap gap-x-8 gap-y-1 text-[15px]`}>
+                {decidedAt && (
+                  <div className="flex gap-2">
+                    <dt>Decided</dt>
+                    <dd className="text-foreground">
+                      {new Date(decidedAt).toLocaleDateString(undefined, { day: "numeric", month: "long", year: "numeric" })}
+                    </dd>
                   </div>
                 )}
-
-                {/* Dissent callout */}
-                {verdict.weaknesses && verdict.weaknesses.length > 0 && (
-                  <motion.div
-                    initial={{ opacity: 0, y: 4 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    transition={{ duration: 0.3, delay: 0.3 }}
-                    className="mt-3 rounded-xl border border-white/[0.07] p-3.5"
-                  >
-                    <div className="mb-2 flex items-center gap-2">
-                      <AgentGlyph agentType="RED_TEAM" size={12} completed />
-                      <span
-                        className="font-mono text-[9.5px] uppercase tracking-[0.12em]"
-                        style={{ color: agentColorAlpha("RED_TEAM", 0.65) }}
-                      >
-                        Dissenting view
-                      </span>
-                    </div>
-                    <p className="text-[12.5px] leading-relaxed text-white/50">
-                      {verdict.weaknesses[0]}
-                    </p>
-                  </motion.div>
-                )}
-              </section>
-
-              {/* Contributing agents footer — compact */}
-              <div className="border-t border-white/[0.06] pt-5">
-                <p className="mb-3 font-mono text-[9.5px] uppercase tracking-[0.14em] text-white/22">
-                  Contributed by
-                </p>
-                <div className="flex flex-wrap gap-1.5">
-                  {executions.map((e) => (
-                    <span
-                      key={e.id}
-                      className="inline-flex items-center gap-1 rounded-full border border-white/[0.07] px-2 py-0.5 font-mono text-[9.5px]"
-                      style={{ color: agentColorAlpha(e.agentType, e.status === "COMPLETED" ? 0.6 : 0.25) }}
-                    >
-                      <AgentGlyph
-                        agentType={e.agentType}
-                        size={10}
-                        completed={e.status === "COMPLETED"}
-                        failed={e.status === "FAILED"}
-                      />
-                      {AGENT_META[e.agentType]?.label ?? e.agentType}
-                    </span>
-                  ))}
+                <div className="flex gap-2">
+                  <dt>Reference</dt>
+                  <dd className="tabular-nums text-foreground">{analysis.id.slice(-8)}</dd>
                 </div>
-              </div>
-            </div>
+              </dl>
+              {!report.classification && (
+                <p className={`${styles.quiet} mt-4 max-w-[60ch]`}>
+                  The Judge didn&apos;t record a classification for this analysis, so its recommendation stands on its own.
+                </p>
+              )}
+            </header>
+
+            {shows("for") && (
+              <Section id="for" title="The case for going ahead">
+                <Points points={report.strengths} source={source} />
+              </Section>
+            )}
+
+            {shows("against") && (
+              <Section id="against" title="The case against">
+                {report.weaknesses.length > 0 && <Points points={report.weaknesses} source={source} />}
+                {report.exchanges.length > 0 && (
+                  <>
+                    <h3 className="mt-14 text-xl font-medium">Challenges raised in the debate</h3>
+                    <ul className={`${styles.rows} mt-5`}>
+                      {report.exchanges.map((e) => (
+                        <li key={e.challenge.id} className="py-5">
+                          <Challenge exchange={e} />
+                        </li>
+                      ))}
+                    </ul>
+                    <TextButton onClick={() => onStage("debate")}>Go back to the full debate</TextButton>
+                  </>
+                )}
+              </Section>
+            )}
+
+            {shows("assumptions") && (
+              <Section id="assumptions" title="What it depends on">
+                {report.assumptions.length > 0 && (
+                  <>
+                    <p className={`${styles.quiet} mt-4`}>
+                      The verdict holds only if these turn out to be true.
+                      {!test && futuresPending && " You can test them once the futures have been modelled."}
+                    </p>
+                    <Points
+                      points={report.assumptions}
+                      source={source}
+                      action={test && ((p) => <TextButton onClick={() => test(draftFromAssumption(p.text))}>Test this assumption</TextButton>)}
+                    />
+                  </>
+                )}
+                {report.questions.length > 0 && (
+                  <>
+                    <h3 className="mt-14 text-xl font-medium">Nobody could establish</h3>
+                    <Points points={report.questions} source={source} />
+                  </>
+                )}
+              </Section>
+            )}
+
+            {shows("positions") && (
+              <Section id="positions" title="Where each agent stands">
+                {openPoints.length > 0 && (
+                  <p className="mt-4">
+                    They still disagree on {openPoints.length === 1 ? "one point" : `${openPoints.length} points`}:{" "}
+                    {openPoints
+                      .map((e) => `the ${agentLabel(e.challenge.speaker)} and the ${agentLabel(e.challenge.target)}`)
+                      .filter((v, i, all) => all.indexOf(v) === i)
+                      .join("; ")}
+                    .
+                  </p>
+                )}
+                <ul className={`${styles.rows} mt-6`}>
+                  {report.positions.map((p) => (
+                    <li key={p.agent} className="py-6">
+                      <AgentPosition position={p} trace={trace} onAsk={onAsk} />
+                    </li>
+                  ))}
+                </ul>
+              </Section>
+            )}
+
+            {shows("risks") && (
+              <Section id="risks" title="What could go wrong">
+                <ul className={`${styles.rows} mt-6`}>
+                  {report.risks.map((r) => (
+                    <li key={r.title} className="py-7">
+                      <Risk risk={r}>{source(r.sources)}</Risk>
+                    </li>
+                  ))}
+                </ul>
+              </Section>
+            )}
+
+            {shows("change") && (
+              <Section id="change" title="What would change this verdict">
+                <Conditions conditions={report.conditions} source={source} onTest={test} />
+              </Section>
+            )}
+
+            {shows("actions") && (
+              <Section id="actions" title="What to do next">
+                <ol className={`${styles.rows} mt-6`}>
+                  {report.actions.map((a, i) => (
+                    <li key={a.title} className="grid grid-cols-[2.2rem_minmax(0,1fr)] py-6">
+                      <span className="text-xl font-medium tabular-nums text-secondary">{i + 1}</span>
+                      <Action action={a}>{source(a.sources)}</Action>
+                    </li>
+                  ))}
+                </ol>
+              </Section>
+            )}
           </div>
-        </div>
+        </article>
       </div>
 
-      {/* ══ MULTIVERSE TRANSITION — full width ══════════════════════════════ */}
-      <motion.div
-        initial={{ opacity: 0 }}
-        animate={{ opacity: 1 }}
-        transition={{ duration: 0.6, delay: 0.4, ease: ORACLE_EASE }}
-        className="relative mt-4 overflow-hidden border-t border-white/[0.07] bg-[#060606]"
-      >
-        {/* Radial glow — Simulator color radiating from bottom center */}
-        <div
-          aria-hidden
-          className="pointer-events-none absolute inset-0"
-          style={{
-            background:
-              "radial-gradient(ellipse 55% 65% at 50% 110%, rgba(229,139,196,0.07) 0%, transparent 65%)",
-          }}
-        />
-
-        <div className="relative z-10 mx-auto max-w-[1180px] px-6 py-16 sm:px-10 md:py-20">
-          <div className="max-w-xl">
-            {/* Handoff: Judge → Simulator */}
-            <div className="mb-6 flex items-center gap-2.5">
-              <AgentGlyph agentType="JUDGE" size={18} completed />
-              <span className="font-mono text-[10px] text-white/20">→</span>
-              <AgentGlyph agentType="SIMULATOR" size={18} completed />
-              <span className="ml-1 font-mono text-[9.5px] uppercase tracking-[0.18em] text-white/25">
-                Multiverse
-              </span>
-            </div>
-
-            <p className="mb-2 font-mono text-[10px] uppercase tracking-[0.2em] text-white/25">
-              The next question
-            </p>
-            <h2 className="mb-4 font-serif text-[clamp(1.8rem,3.5vw,2.6rem)] font-normal leading-[1.12] tracking-[-0.018em] text-white">
-              What happens if you choose differently?
-            </h2>
-            <p className="mb-8 text-[15px] leading-[1.8] text-white/40">
-              The verdict represents the strongest assessment of your decision based on current
-              information. But assumptions can shift, constraints can change, and other paths
-              create other outcomes. Explore them.
-            </p>
-
-            <button
-              onClick={onExploreFutures}
-              className="inline-flex items-center gap-2.5 rounded-xl bg-white px-6 py-3.5 text-[13px] font-medium text-black transition hover:opacity-90"
-            >
-              Explore alternative futures
-              <ArrowRight className="h-4 w-4" />
-            </button>
-          </div>
-        </div>
-      </motion.div>
+      <IntoFutures
+        title={displayDecisionTitle(analysis.decision.title)}
+        futures={futures}
+        pending={futuresPending}
+        onGo={() => onStage("futures")}
+      />
     </div>
   );
 }
 
-// ─── Stat block ───────────────────────────────────────────────────────────────
+function useCurrentSection(page: React.RefObject<HTMLDivElement | null>, ids: string) {
+  const [current, setCurrent] = useState<string | null>(null);
+  useEffect(() => {
+    const el = page.current;
+    if (!el) return;
+    const read = () => {
+      const line = el.getBoundingClientRect().top + el.clientHeight * 0.35;
+      let at: string | null = null;
+      for (const id of ids.split(",")) {
+        const top = document.getElementById(`verdict-${id}`)?.getBoundingClientRect().top;
+        if (top !== undefined && top <= line) at = id;
+      }
+      setCurrent(at);
+    };
+    read();
+    el.addEventListener("scroll", read, { passive: true });
+    return () => el.removeEventListener("scroll", read);
+  }, [page, ids]);
+  return current;
+}
 
-function StatBlock({ value, label }: { value: number; label: string }) {
+// ─── Pieces ───────────────────────────────────────────────────────────────────
+
+function Section({ id, title, children }: { id: string; title: string; children: ReactNode }) {
+  return (
+    <section id={`verdict-${id}`} aria-label={title} className={styles.section}>
+      <h2>{title}</h2>
+      {children}
+    </section>
+  );
+}
+
+function TextButton({ onClick, children }: { onClick: () => void; children: ReactNode }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="inline-flex min-h-[44px] items-center text-left text-[15px] font-medium underline decoration-white/30 underline-offset-[5px] transition-colors hover:decoration-white"
+    >
+      {children}
+    </button>
+  );
+}
+
+function AgentName({ agent }: { agent: string }) {
+  return (
+    <span className="font-semibold" style={{ color: agentColor(agent) }}>
+      {agentLabel(agent)}
+    </span>
+  );
+}
+
+function Points({
+  points,
+  source,
+  action,
+}: {
+  points: VerdictPoint[];
+  source: (s: VerdictSource[]) => ReactNode;
+  action?: ((p: VerdictPoint) => ReactNode) | null;
+}) {
+  return (
+    <ul className={`${styles.rows} mt-6`}>
+      {points.map((p) => (
+        <li key={p.text} className="py-5">
+          <p className="text-lg leading-snug">{p.text}</p>
+          <div className="mt-1 flex flex-col items-start">
+            {action?.(p)}
+            {source(p.sources)}
+          </div>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** Who a statement rests on. Opens to the finding, its sources and the argument about it. */
+function Sources({ traces, onAsk }: { traces: Trace[]; onAsk: (q: string) => void }) {
+  if (traces.length === 0) return null;
+  const agents = [...new Set(traces.map((t) => t.agent))];
+  return (
+    <details className={`${styles.source} w-full`}>
+      <summary>
+        <span>Based on</span>
+        {agents.map((a) => (a ? <AgentName key={a} agent={a} /> : <span key="web">an outside source</span>))}
+      </summary>
+      <div className="mt-2 space-y-8 border-l border-border pb-2 pl-5">
+        {traces.map((t) => (
+          <TraceBody key={t.key} trace={t} onAsk={onAsk} />
+        ))}
+      </div>
+    </details>
+  );
+}
+
+function TraceBody({ trace, onAsk }: { trace: Trace; onAsk: (q: string) => void }) {
   return (
     <div>
-      <span className="block font-mono text-[28px] font-light tabular-nums leading-none text-white">
-        {value}
-      </span>
-      <span className="mt-1.5 block font-mono text-[9.5px] uppercase tracking-[0.14em] text-white/30">
-        {label}
-      </span>
+      <p className="font-medium">
+        {trace.agent && (
+          <>
+            <AgentName agent={trace.agent} />{" "}
+          </>
+        )}
+        {trace.title}
+      </p>
+      {trace.body && <p className="mt-1 text-base text-secondary">{trace.body}</p>}
+      {trace.evidence.length > 0 ? (
+        <ul className="mt-2">
+          {trace.evidence.map((e) => (
+            <li key={e.id}>
+              <a
+                href={/^https?:\/\//i.test(e.url) ? e.url : undefined}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex min-h-[44px] items-center text-[15px] underline decoration-white/30 underline-offset-[5px] hover:decoration-white"
+              >
+                {e.title}
+                {e.publisher ? `, ${e.publisher}` : ""}
+              </a>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        trace.body && <p className={`${styles.quiet} mt-1 text-[15px]`}>No outside source backs this up.</p>
+      )}
+      {trace.exchanges.map((e) => (
+        <Exchanged key={e.challenge.id} exchange={e} />
+      ))}
+      <TextButton onClick={() => onAsk(`About "${trace.title}": `)}>Ask ORACLE about this</TextButton>
     </div>
+  );
+}
+
+function Exchanged({ exchange }: { exchange: Exchange }) {
+  return (
+    <div className="mt-4 space-y-2 text-base">
+      {[exchange.challenge, ...exchange.replies].map((l) => (
+        <p key={l.id}>
+          <AgentName agent={l.speaker} /> <span className="text-secondary">{l.text}</span>
+        </p>
+      ))}
+      <Outcome exchange={exchange} />
+    </div>
+  );
+}
+
+function Outcome({ exchange }: { exchange: Exchange }) {
+  return (
+    <p className={`text-[15px] ${exchange.settled ? styles.quiet : "font-medium text-white"}`}>{exchange.outcome}.</p>
+  );
+}
+
+function Challenge({ exchange }: { exchange: Exchange }) {
+  const { challenge, replies, finding } = exchange;
+  return (
+    <>
+      <p className={`${styles.quiet} text-[15px]`}>
+        <AgentName agent={challenge.speaker} /> to the <AgentName agent={challenge.target ?? ""} />
+        {finding && <>, on “{displayText(finding.title)}”</>}
+      </p>
+      <p className="mt-1.5 text-lg leading-snug">{challenge.text}</p>
+      <div className="mt-2">
+        <Outcome exchange={exchange} />
+      </div>
+      {replies.length > 0 && (
+        <details className={styles.source}>
+          <summary>How they answered</summary>
+          <div className="mt-1 space-y-2 border-l border-border pb-2 pl-5 text-base">
+            {replies.map((l) => (
+              <p key={l.id}>
+                <AgentName agent={l.speaker} /> <span className="text-secondary">{l.text}</span>
+              </p>
+            ))}
+          </div>
+        </details>
+      )}
+    </>
+  );
+}
+
+function AgentPosition({
+  position: p,
+  trace,
+  onAsk,
+}: {
+  position: Position;
+  trace: (s: VerdictSource[]) => Trace[];
+  onAsk: (q: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const loud = p.standing === "disputed" || p.standing === "conceded";
+  return (
+    <>
+      <div className="flex flex-wrap items-baseline justify-between gap-x-6">
+        <h3 className="text-lg">
+          <AgentName agent={p.agent} />
+        </h3>
+        <span className={`text-[15px] ${loud ? "font-medium text-white" : styles.quiet}`}>{p.status}</span>
+      </div>
+      <p className="mt-1.5">{p.position}</p>
+      {p.contribution && (
+        <p className={`${styles.quiet} mt-1`}>
+          Main contribution: <span className="text-foreground">{p.contribution}</span>
+        </p>
+      )}
+      {p.findings.length > 0 && (
+        <details className={styles.source} onToggle={(e) => setOpen(e.currentTarget.open)}>
+          <summary>
+            {p.findings.length === 1 ? "The finding" : `${p.findings.length} findings`}
+            {p.exchanges.length > 0 ? " and the argument" : ""}
+          </summary>
+          {open && (
+            <div className="mt-2 space-y-8 border-l border-border pb-2 pl-5">
+              {trace(p.findings.map((f) => ({ type: "finding", id: f.id }))).map((t) => (
+                <TraceBody key={t.key} trace={t} onAsk={onAsk} />
+              ))}
+            </div>
+          )}
+        </details>
+      )}
+    </>
+  );
+}
+
+const SEVERITY = { CRITICAL: "Critical", HIGH: "High", MODERATE: "Moderate", LOW: "Low" };
+
+function Risk({ risk, children }: { risk: VerdictRisk; children: ReactNode }) {
+  return (
+    <div className={styles.risk} data-severity={risk.severity}>
+      <p className={`text-[15px] ${risk.severity === "CRITICAL" ? "font-semibold" : styles.quiet}`}>
+        {risk.severity ? SEVERITY[risk.severity] : "Severity not rated"}
+      </p>
+      <h4 className="mt-1">{risk.title}</h4>
+      {risk.explanation && <p className="mt-2">{risk.explanation}</p>}
+      {(risk.consequence || risk.mitigation) && (
+        <dl className="mt-4 grid gap-x-8 gap-y-3 sm:grid-cols-2">
+          {risk.consequence && (
+            <div>
+              <dt className={`${styles.quiet} text-[15px]`}>If it happens</dt>
+              <dd>{risk.consequence}</dd>
+            </div>
+          )}
+          {risk.mitigation && (
+            <div>
+              <dt className={`${styles.quiet} text-[15px]`}>How to guard against it</dt>
+              <dd>{risk.mitigation}</dd>
+            </div>
+          )}
+        </dl>
+      )}
+      <div className="mt-2">{children}</div>
+    </div>
+  );
+}
+
+function Conditions({
+  conditions,
+  source,
+  onTest,
+}: {
+  conditions: VerdictCondition[];
+  source: (s: VerdictSource[]) => ReactNode;
+  onTest: ((d: FutureDraft) => void) | null;
+}) {
+  const groups = [
+    { title: "Would strengthen the case", items: conditions.filter((c) => c.effect === "STRENGTHENS") },
+    { title: "Would weaken it", items: conditions.filter((c) => c.effect === "WEAKENS") },
+    { title: "Would make a difference", items: conditions.filter((c) => !c.effect) },
+  ].filter((g) => g.items.length > 0);
+  return groups.map((g) => (
+    <div key={g.title} className="mt-10">
+      <h3 className="text-xl font-medium">{g.title}</h3>
+      <ul className={`${styles.rows} mt-4`}>
+        {g.items.map((c) => (
+          <li key={c.if} className="py-5">
+            <p className="text-lg leading-snug">{/^if\b/i.test(c.if) ? c.if : `If ${c.if[0].toLowerCase()}${c.if.slice(1)}`}</p>
+            <p className="mt-1.5 text-secondary">
+              {c.then[0].toUpperCase() + c.then.slice(1)}
+              {/[.!?]$/.test(c.then) ? "" : "."}
+            </p>
+            <div className="mt-1 flex flex-col items-start">
+              {onTest && <TextButton onClick={() => onTest(draftFromCondition(c.if))}>Test this in Futures</TextButton>}
+              {source(c.sources)}
+            </div>
+          </li>
+        ))}
+      </ul>
+    </div>
+  ));
+}
+
+const PRIORITY = { FIRST: "Do this first", NEXT: "Next", LATER: "Later" };
+
+function Action({ action: a, children }: { action: VerdictAction; children: ReactNode }) {
+  return (
+    <div>
+      <h3 className="text-xl font-medium leading-snug">{a.title}</h3>
+      {a.priority && <p className={`${styles.quiet} text-[15px]`}>{PRIORITY[a.priority]}</p>}
+      {a.explanation && <p className="mt-2">{a.explanation}</p>}
+      {a.purpose && (
+        <p className="mt-2">
+          <span className={styles.quiet}>Why: </span>
+          {a.purpose}
+        </p>
+      )}
+      {a.dependsOn && (
+        <p className="mt-1">
+          <span className={styles.quiet}>Needs: </span>
+          {a.dependsOn}
+        </p>
+      )}
+      <div className="mt-1">{children}</div>
+    </div>
+  );
+}
+
+// ─── The way into Futures ─────────────────────────────────────────────────────
+
+/** The decision as the root of what comes next. Branches carry real names or none. */
+function IntoFutures({
+  title,
+  futures,
+  pending,
+  onGo,
+}: {
+  title: string;
+  futures: { id: string; name: string }[];
+  pending: boolean;
+  onGo: () => void;
+}) {
+  const ref = useRef<HTMLElement>(null);
+  const [seen, setSeen] = useState(false);
+  const [leaving, setLeaving] = useState(false);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const observer = new IntersectionObserver(([e]) => e.isIntersecting && setSeen(true), { threshold: 0.35 });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+  const go = () => {
+    setLeaving(true);
+    setTimeout(onGo, matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 520);
+  };
+  const named = futures.slice(0, 5);
+  const branches = useMemo(() => {
+    const n = named.length || 3;
+    return Array.from({ length: n }, (_, i) => 30 + (i * 240) / Math.max(1, n - 1));
+  }, [named.length]);
+
+  return (
+    <section
+      ref={ref}
+      aria-label="Possible futures"
+      className={styles.futures}
+      {...(seen ? { "data-seen": "" } : {})}
+      {...(leaving ? { "data-leaving": "" } : {})}
+    >
+      <div className="mx-auto grid max-w-[1120px] items-center gap-12 px-5 py-20 lg:grid-cols-2 lg:px-11 lg:py-32">
+        <div>
+          <h2 className="max-w-[18ch] text-[clamp(30px,4vw,50px)] font-light leading-[1.1] tracking-[-0.03em]">
+            What happens if you choose differently?
+          </h2>
+          <p className="mt-5 max-w-[46ch] text-lg leading-relaxed text-secondary">
+            A verdict tells you what the evidence supports today. Change an assumption and see where it leads. This
+            verdict stays exactly as it is.
+          </p>
+          <button
+            type="button"
+            onClick={go}
+            disabled={futures.length === 0 && !pending}
+            className="btn btn-primary mt-8"
+          >
+            Explore possible futures
+          </button>
+          {futures.length === 0 && (
+            <p role="status" className="mt-3 text-[15px] text-secondary">
+              {pending ? "The Simulator is still modelling them." : "No futures were modelled for this analysis."}
+            </p>
+          )}
+        </div>
+        <div aria-hidden className="relative">
+          <svg viewBox="0 0 520 300" className="block w-full overflow-visible">
+            <circle cx="162" cy="150" r="6" fill="#F5F5F5" />
+            {branches.map((y, i) => (
+              <path key={i} d={`M 168 150 C 260 150 240 ${y} 350 ${y}`} pathLength={1} fill="none" stroke="#F5F5F5" strokeOpacity={0.55} strokeWidth="1.5" />
+            ))}
+          </svg>
+          {named.map((f, i) => (
+            <span
+              key={f.id}
+              className="absolute left-[69%] line-clamp-2 w-[31%] -translate-y-1/2 text-[15px] leading-tight"
+              style={{ top: `${(branches[i] / 300) * 100}%` }}
+            >
+              {f.name}
+            </span>
+          ))}
+          <span className="absolute left-0 top-1/2 line-clamp-5 w-[27%] -translate-y-1/2 text-right text-sm leading-tight text-secondary">{title}</span>
+        </div>
+      </div>
+    </section>
   );
 }

@@ -1,33 +1,36 @@
 "use client";
 
+import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useRef, useState, type KeyboardEvent } from "react";
-import { motion, AnimatePresence } from "motion/react";
-import { useAuth } from "@/lib/auth";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { AnimatePresence, motion } from "motion/react";
+import { ArrowUpRight } from "lucide-react";
+import { agentColor } from "@/lib/agent-colors";
 import { api, ApiError } from "@/lib/api";
-import { AgentGlyph } from "./agent-glyph";
+import { useAuth } from "@/lib/auth";
+import { ANALYSIS_LIST_KEY, statusLabel, type AnalysisListResponse } from "@/lib/analysis-list";
+import { displayDecisionTitle, timeAgo } from "@/lib/oracle";
+import { PENDING_DECISION_KEY } from "@/lib/pending-decision";
+import { ASKING } from "@/lib/oracle-lines";
+import { useSound } from "@/lib/sound";
+import { prefersListening, warmVoicesFromClick } from "@/lib/voice-session";
+import { SPECIALISTS } from "./landing-data";
+import { Typed } from "./landing-host";
 import { ORACLE_EASE } from "./motion-primitives";
-import { ArrowRight, Loader2 } from "lucide-react";
+import { OracleRoom, type RoomPhase } from "./oracle-room";
+import { TopBar } from "./top-bar";
+import styles from "./entry-screen.module.css";
 
 const EXAMPLES = [
-  "Should I launch my startup now or wait?",
+  "Should I launch now or wait six months?",
   "Should we expand into another market?",
-  "Is this business model sustainable?",
-  "Should I change my product strategy?",
+  "Should I take the job or stay where I am?",
 ];
 
-const AGENTS: [string, string][] = [
-  ["STRATEGIST", "Strategist"],
-  ["SKEPTIC", "Skeptic"],
-  ["RED_TEAM", "Red Team"],
-  ["RESEARCHER", "Researcher"],
-  ["ADVOCATE", "Advocate"],
-  ["SIMULATOR", "Simulator"],
-  ["JUDGE", "Judge"],
-];
+const VALID_CATEGORIES = ["business", "career", "finance", "health", "education", "technology", "personal", "other"];
 
-interface Draft {
-  raw: string;
+interface Interpretation {
   title: string;
   objective: string;
   category?: string;
@@ -35,419 +38,501 @@ interface Draft {
   clarifyingQuestions: string[];
 }
 
+interface Draft extends Interpretation {
+  raw: string;
+}
+
+type Phase = "ask" | "reading" | "questions" | "review" | "starting";
+
+/** How long the curtain takes to close over the page. */
+const CURTAIN_MS = 1250;
+
+const swap = {
+  initial: { opacity: 0, y: 36 },
+  animate: { opacity: 1, y: 0 },
+  exit: { opacity: 0, y: -24 },
+  transition: { duration: 0.42, ease: ORACLE_EASE },
+};
+
+/** What ORACLE says while someone is still typing. */
+function listeningLine(text: string, name: string | null, returning: boolean): string {
+  const n = text.trim().length;
+  if (n === 0) return (returning ? ASKING.helloAgain : ASKING.hello).replace("Hii!", `Hii${name ? ` ${name}` : ""}!`);
+  if (n < 18) return ASKING.few;
+  if (n < 55) return ASKING.some;
+  if (n < 120) return ASKING.more;
+  return ASKING.plenty;
+}
+
 export function EntryScreen() {
   const router = useRouter();
   const { user, loading } = useAuth();
   const [value, setValue] = useState("");
-  const [focused, setFocused] = useState(false);
+  const [phase, setPhase] = useState<Phase>("ask");
   const [draft, setDraft] = useState<Draft | null>(null);
-  const [activating, setActivating] = useState(false);
-  const [interpreting, setInterpreting] = useState(false);
+  const [answers, setAnswers] = useState<Record<string, string>>({});
+  const [at, setAt] = useState(0);
   const [error, setError] = useState<string | null>(null);
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const resumeRef = useRef(false);
 
-  const resize = () => {
-    const el = textareaRef.current;
-    if (!el) return;
-    el.style.height = "0px";
-    el.style.height = `${Math.min(Math.max(el.scrollHeight, 68), 240)}px`;
-  };
+  const { data: list, isError: listFailed } = useQuery({
+    queryKey: [...ANALYSIS_LIST_KEY, "recent"],
+    queryFn: () => api.get<AnalysisListResponse>("/analyses?pageSize=4"),
+    enabled: !!user,
+  });
+  const recent = list?.items ?? [];
 
-  const applyExample = (text: string) => {
-    setValue(text);
-    setError(null);
-    requestAnimationFrame(() => {
-      const el = textareaRef.current;
-      if (el) {
-        el.focus();
-        el.setSelectionRange(text.length, text.length);
-      }
-      resize();
-    });
-  };
-
-  const interpret = async (rawInput?: string) => {
-    const trimmed = (rawInput ?? value).trim();
-    if (trimmed.length < 10) {
-      setError("Describe the decision in at least a sentence.");
+  const interpret = async (input: string) => {
+    const raw = input.trim();
+    if (raw.length < 10) {
+      setError(ASKING.short);
       return;
     }
     setError(null);
-    setInterpreting(true);
-
-    // LLM interpretation — falls back to local parsing when unavailable
-    // (offline, mock without fixture, or signed-out 401).
+    setPhase("reading");
+    // Falls back to the person's own words when interpretation is unavailable
+    // (offline or signed out).
+    let next: Draft = { raw, title: fallbackTitle(raw), objective: raw.slice(0, 2000), assumptions: [], clarifyingQuestions: [] };
     try {
-      const result = await api.post<{
-        title: string;
-        objective: string;
-        category?: string;
-        assumptions: string[];
-        clarifyingQuestions: string[];
-      }>("/decisions/interpret", { text: trimmed });
-      setDraft({
-        raw: trimmed,
-        title: result.title || fallbackTitle(trimmed),
-        objective: result.objective || trimmed,
+      const result = await api.post<Interpretation>("/decisions/interpret", { text: raw });
+      next = {
+        raw,
+        title: result.title || next.title,
+        objective: result.objective || next.objective,
         category: result.category,
         assumptions: result.assumptions ?? [],
         clarifyingQuestions: result.clarifyingQuestions ?? [],
-      });
+      };
     } catch {
-      setDraft({
-        raw: trimmed,
-        title: fallbackTitle(trimmed),
-        objective: trimmed,
-        assumptions: [],
-        clarifyingQuestions: [],
-      });
-    } finally {
-      setInterpreting(false);
+      // Their own words are enough to go on.
     }
+    setDraft(next);
+    setAnswers({});
+    setAt(0);
+    setPhase(next.clarifyingQuestions.length > 0 ? "questions" : "review");
   };
 
-  const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      interpret();
-    }
-  };
+  // Arriving with a question already typed, from the front page or from signing in.
+  useEffect(() => {
+    const pending = sessionStorage.getItem(PENDING_DECISION_KEY);
+    if (!pending) return;
+    setValue(pending);
+    resumeRef.current = true;
+  }, []);
+  useEffect(() => {
+    if (!user || !resumeRef.current) return;
+    resumeRef.current = false;
+    const pending = sessionStorage.getItem(PENDING_DECISION_KEY);
+    sessionStorage.removeItem(PENDING_DECISION_KEY);
+    if (pending) void interpret(pending);
+  }, [user]);
 
-  const confirm = async () => {
+  const start = async () => {
     if (!draft) return;
     if (!user) {
+      sessionStorage.setItem(PENDING_DECISION_KEY, draft.raw);
       router.push("/login");
       return;
     }
-    setActivating(true);
+    warmVoicesFromClick();
+    setPhase("starting");
     setError(null);
     try {
-      const VALID_CATEGORIES = [
-        "business", "career", "finance", "health",
-        "education", "technology", "personal", "other",
-      ];
+      const answered = draft.clarifyingQuestions.filter((q) => answers[q]?.trim()).map((q) => `${q}\n${answers[q].trim()}`);
+      const closed = new Promise((resolve) => setTimeout(resolve, CURTAIN_MS + 500));
       const decision = await api.post<{ id: string }>("/decisions", {
         title: draft.title,
-        description: draft.raw,
+        description: [draft.raw, ...answered].join("\n\n").slice(0, 10_000),
         objective: draft.objective,
-        ...(draft.category && VALID_CATEGORIES.includes(draft.category)
-          ? { category: draft.category }
-          : {}),
+        ...(draft.category && VALID_CATEGORIES.includes(draft.category) ? { category: draft.category } : {}),
         ...(draft.assumptions.length > 0 ? { constraints: draft.assumptions } : {}),
       });
-      const analysis = await api.post<{ id: string }>("/analyses", {
-        decisionId: decision.id,
-      });
+      const analysis = await api.post<{ id: string }>("/analyses", { decisionId: decision.id });
       await api.post(`/analyses/${analysis.id}/start`);
-      await new Promise((r) => setTimeout(r, 480));
+      await closed; // let the curtain close first
       router.push(`/app/analysis/${analysis.id}`);
     } catch (e) {
       setError(describeError(e));
-      setActivating(false);
+      setPhase("review");
     }
   };
 
-  const canSubmit = value.trim().length > 0 && !loading && !interpreting;
+  const restart = () => {
+    setPhase("ask");
+    setDraft(null);
+    setError(null);
+  };
+
+  const room: Record<Phase, RoomPhase> = { ask: "listening", reading: "reading", questions: "asking", review: "assembled", starting: "convening" };
+  const answer = draft ? (answers[draft.clarifyingQuestions[at]] ?? "") : "";
+  const bright = phase === "questions" || phase === "review" || phase === "starting";
+  const name = user?.name?.split(" ")[0] ?? null;
+  // Not knowing the past only changes the greeting, so it never holds anyone up.
+  const ready = !loading && (!user || !!list || listFailed);
+
+  // ORACLE only writes here; it does not speak.
+  const sound = useSound();
+  useEffect(() => {
+    if (!sound) return;
+    // Someone who listens to investigations will need the voices next, so start now.
+    if (prefersListening()) warmVoicesFromClick();
+  }, [sound]);
 
   return (
-    <main className="relative flex flex-1 flex-col items-center justify-center bg-black px-6 pb-24 pt-8 sm:px-10">
-      {/* Scan line on activation */}
-      <AnimatePresence>
-        {(draft || activating) && (
-          <motion.div
-            key={activating ? "sweep-activate" : "sweep-lock"}
-            aria-hidden
-            className="pointer-events-none fixed inset-x-0 top-0 z-30 h-px bg-white/50"
-            initial={{ y: "-10vh", opacity: 0 }}
-            animate={{ y: "105vh", opacity: [0, 0.6, 0.6, 0] }}
-            transition={{ duration: activating ? 0.65 : 0.8, ease: ORACLE_EASE }}
-          />
-        )}
-      </AnimatePresence>
+    <div className={styles.screen} data-tone={bright ? "bright" : "dark"} data-phase={phase}>
+      <span aria-hidden className={styles.flood} />
+      <TopBar tone={bright ? "dark" : "light"} />
+      <main className={styles.table}>
+        <div className={styles.seatRoom}>
+          <OracleRoom phase={room[phase]} text={phase === "questions" ? answer : value} />
+        </div>
 
-      <div className="w-full max-w-[720px]">
-        <AnimatePresence mode="wait">
-
-          {/* ── COMPOSE STATE ── */}
-          {!draft && (
-            <motion.div
-              key="compose"
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0, y: -12 }}
-              transition={{ duration: 0.35, ease: ORACLE_EASE }}
-            >
-              {/* Hero heading */}
-              <motion.div
-                initial={{ opacity: 0, y: 10 }}
-                animate={{ opacity: focused ? 0.3 : 1, y: 0 }}
-                transition={{ duration: 0.5, ease: ORACLE_EASE }}
-                className="mb-10"
-              >
-                <p className="mb-4 font-mono text-[10px] uppercase tracking-[0.24em] text-white/35">
-                  Decision Intelligence
-                </p>
-                <h1 className="font-serif text-[clamp(2.6rem,6.5vw,4.6rem)] font-normal leading-[1.0] tracking-[-0.025em] text-white">
-                  Every decision<br />creates a future.
-                </h1>
-                <p className="mt-5 max-w-md text-[15px] leading-relaxed text-white/40">
-                  Describe what you&apos;re weighing. A network of specialized agents will
-                  investigate, debate, and explore possibilities before you commit.
-                </p>
-              </motion.div>
-
-              {/* Brand mark */}
-              <motion.div
-                initial={{ opacity: 0, scale: 0.94 }}
-                animate={{ opacity: 1, scale: 1 }}
-                transition={{ delay: 0.15, duration: 0.55, ease: ORACLE_EASE }}
-                className="mb-10 flex justify-center"
-              >
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img
-                  src="/logo.png"
-                  alt="ORACLE"
-                  className="h-56 w-56 rounded-[2rem] object-contain sm:h-64 sm:w-64"
-                  draggable={false}
-                />
-              </motion.div>
-
-              {/* Input surface */}
-              <motion.div
-                initial={{ opacity: 0, y: 8 }}
-                animate={{ opacity: 1, y: 0 }}
-                transition={{ delay: 0.1, duration: 0.4, ease: ORACLE_EASE }}
-                className={`rounded-xl border transition-colors duration-200 ${
-                  focused
-                    ? "border-white/15 bg-white/[0.04]"
-                    : "border-white/[0.07] bg-white/[0.02] hover:border-white/10"
-                }`}
-              >
-                <textarea
-                  ref={textareaRef}
+        <div className={styles.talk}>
+          <AnimatePresence mode="wait" initial={false}>
+            {phase === "ask" || phase === "reading" ? (
+              <motion.div key="ask" {...swap}>
+                <Ask
                   value={value}
-                  onChange={(e) => {
-                    setValue(e.target.value);
-                    resize();
+                  busy={phase === "reading"}
+                  says={ready ? (phase === "reading" ? ASKING.reading : listeningLine(value, name, recent.length > 0)) : ""}
+                  error={error}
+                  onChange={(next) => {
+                    setValue(next);
+                    setError(null);
                   }}
-                  onKeyDown={onKeyDown}
-                  onFocus={() => setFocused(true)}
-                  onBlur={() => setFocused(false)}
-                  placeholder="What decision are you trying to make?"
-                  autoFocus
-                  rows={2}
-                  style={{ minHeight: 68 }}
-                  className="w-full resize-none bg-transparent px-5 pb-2 pt-5 text-[16px] leading-relaxed tracking-[-0.01em] text-white placeholder:text-white/25 focus:outline-none"
+                  onSubmit={() => void interpret(value)}
                 />
+              </motion.div>
+            ) : phase === "questions" && draft ? (
+              <motion.div key={`question-${at}`} {...swap}>
+                <Question
+                  text={draft.clarifyingQuestions[at]}
+                  value={answer}
+                  position={at + 1}
+                  total={draft.clarifyingQuestions.length}
+                  onChange={(a) => setAnswers((prev) => ({ ...prev, [draft.clarifyingQuestions[at]]: a }))}
+                  onNext={() => (at + 1 < draft.clarifyingQuestions.length ? setAt(at + 1) : setPhase("review"))}
+                  onBack={() => (at > 0 ? setAt(at - 1) : restart())}
+                  onSkipAll={() => setPhase("review")}
+                />
+              </motion.div>
+            ) : draft ? (
+              <motion.div key="review" {...swap}>
+                <Review
+                  draft={draft}
+                  answered={draft.clarifyingQuestions.filter((q) => answers[q]?.trim()).length}
+                  signedIn={!!user}
+                  error={error}
+                  onRemoveAssumption={(text) => setDraft({ ...draft, assumptions: draft.assumptions.filter((a) => a !== text) })}
+                  onStart={() => void start()}
+                  onQuestions={() => {
+                    setAt(0);
+                    setPhase("questions");
+                  }}
+                  onEdit={restart}
+                />
+              </motion.div>
+            ) : null}
+          </AnimatePresence>
+        </div>
+      </main>
 
-                <div className="flex items-center justify-between px-4 pb-3.5 pt-1">
-                  <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-white/20">
-                    {focused ? "Enter to investigate · Shift+Enter new line" : "Enter to investigate"}
+      {phase === "ask" && ready && value === "" && (
+        <Shelf title={recent.length > 0 ? "Where we left off" : "Or borrow one of these"}>
+          {recent.length > 0
+            ? recent.map((a) => (
+                <Link key={a.id} href={`/app/analysis/${a.id}`}>
+                  <span>{a.decision ? displayDecisionTitle(a.decision.title) : "Untitled decision"}</span>
+                  <span>
+                    {statusLabel(a.status)}, {timeAgo(a.createdAt)}
+                    <ArrowUpRight aria-hidden className="h-5 w-5" />
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => void interpret()}
-                    disabled={!canSubmit}
-                    className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 font-mono text-[11px] tracking-[0.08em] transition-all duration-150 ${
-                      canSubmit
-                        ? "bg-white text-black hover:bg-white/90"
-                        : "cursor-not-allowed bg-white/8 text-white/25"
-                    }`}
-                  >
-                    {loading || interpreting ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <>Investigate</>
-                    )}
-                  </button>
-                </div>
-              </motion.div>
-
-              {error && (
-                <p className="mt-3 font-mono text-[11px] text-white/50">{error}</p>
-              )}
-
-              {/* Example prompts */}
-              <motion.div
-                initial={{ opacity: 0 }}
-                animate={{ opacity: focused ? 0 : 1 }}
-                transition={{ duration: 0.3, ease: ORACLE_EASE }}
-                className="mt-8 flex flex-col gap-0"
-              >
-                {EXAMPLES.map((example) => (
-                  <button
-                    key={example}
-                    type="button"
-                    onClick={() => applyExample(example)}
-                    className="group flex items-center justify-between border-t border-white/[0.05] py-3 text-left text-[13px] text-white/35 transition-colors duration-150 hover:text-white/70"
-                  >
-                    <span>{example}</span>
-                    <ArrowRight className="h-3.5 w-3.5 shrink-0 opacity-0 transition-all duration-150 group-hover:translate-x-0.5 group-hover:opacity-60" />
-                  </button>
-                ))}
-                <div className="border-t border-white/[0.05]" />
-              </motion.div>
-
-              {!user && !loading && (
-                <p className="mt-8 font-mono text-[10px] uppercase tracking-[0.14em] text-white/20">
-                  You&apos;ll be asked to sign in before the investigation starts.
-                </p>
-              )}
-            </motion.div>
-          )}
-
-          {/* ── CONFIRM STATE ── */}
-          {draft && !activating && (
-            <motion.div
-              key="confirm"
-              initial={{ opacity: 0, y: 16 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -16 }}
-              transition={{ duration: 0.38, ease: ORACLE_EASE }}
-              className="space-y-10"
-            >
-              {/* Decision title */}
-              <div>
-                <p className="mb-3 font-mono text-[10px] uppercase tracking-[0.24em] text-white/35">
-                  Decision locked
-                </p>
-                <h2 className="font-serif text-[clamp(2rem,4.5vw,3rem)] font-normal leading-[1.08] tracking-[-0.02em] text-white">
-                  {draft.title}
-                </h2>
-                {draft.raw !== draft.title && (
-                  <p className="mt-3 max-w-xl text-[14px] leading-relaxed text-white/45">
-                    {draft.raw}
-                  </p>
-                )}
-                {draft.objective !== draft.raw && (
-                  <p className="mt-3 max-w-xl text-[14px] leading-relaxed text-white/60">
-                    {draft.objective}
-                  </p>
-                )}
-              </div>
-
-              {/* Assumptions surfaced by interpretation */}
-              {draft.assumptions.length > 0 && (
-                <div>
-                  <p className="mb-3 font-mono text-[10px] uppercase tracking-[0.18em] text-white/25">
-                    Assumptions ORACLE is making
-                  </p>
-                  <ul className="space-y-1.5">
-                    {draft.assumptions.map((a, i) => (
-                      <li key={i} className="flex items-start gap-2.5 text-[13px] text-white/55">
-                        <span className="mt-1.5 h-1 w-1 shrink-0 rotate-45 bg-white/40" />
-                        {a}
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-
-              {/* Optional clarifying questions */}
-              {draft.clarifyingQuestions.length > 0 && (
-                <div>
-                  <p className="mb-3 font-mono text-[10px] uppercase tracking-[0.18em] text-white/25">
-                    Worth knowing (optional)
-                  </p>
-                  <ul className="space-y-1.5">
-                    {draft.clarifyingQuestions.map((q, i) => (
-                      <li key={i} className="flex items-start gap-2.5 text-[13px] text-white/55">
-                        <span className="mt-0.5 font-mono text-[10px] text-white/30">?</span>
-                        {q}
-                      </li>
-                    ))}
-                  </ul>
-                  <p className="mt-2 text-[11px] text-white/30">
-                    Agents will proceed with stated assumptions — you can refine details with
-                    ORACLE after the verdict.
-                  </p>
-                </div>
-              )}
-
-              {/* Agent roster */}
-              <div>
-                <p className="mb-4 font-mono text-[10px] uppercase tracking-[0.18em] text-white/25">
-                  Seven agents ready
-                </p>
-                <div className="flex flex-wrap gap-x-6 gap-y-3">
-                  {AGENTS.map(([key, label], i) => (
-                    <motion.div
-                      key={key}
-                      initial={{ opacity: 0 }}
-                      animate={{ opacity: 1 }}
-                      transition={{ delay: 0.04 + i * 0.04, duration: 0.25, ease: ORACLE_EASE }}
-                      className="flex items-center gap-2"
-                    >
-                      <AgentGlyph agentType={key} size={22} completed />
-                      <span className="font-mono text-[11px] tracking-[0.06em] text-white/50">
-                        {label}
-                      </span>
-                    </motion.div>
-                  ))}
-                </div>
-              </div>
-
-              {/* CTA */}
-              <div className="flex items-center gap-3 pt-1">
-                <button
-                  type="button"
-                  onClick={() => void confirm()}
-                  className="inline-flex items-center gap-2 rounded-lg bg-white px-5 py-2.5 font-mono text-[12px] tracking-[0.08em] text-black transition-opacity hover:opacity-90"
-                >
-                  Start investigation
-                  <ArrowRight className="h-3.5 w-3.5" />
+                </Link>
+              ))
+            : EXAMPLES.map((text) => (
+                <button key={text} type="button" onClick={() => setValue(text)}>
+                  <span>{text}</span>
                 </button>
-                <button
-                  type="button"
-                  onClick={() => { setDraft(null); setError(null); }}
-                  className="rounded-lg border border-white/10 px-5 py-2.5 font-mono text-[12px] tracking-[0.08em] text-white/50 transition-colors hover:border-white/20 hover:text-white/80"
-                >
-                  Edit
-                </button>
-              </div>
-
-              {error && (
-                <p className="font-mono text-[11px] text-white/50">{error}</p>
-              )}
-            </motion.div>
+              ))}
+          {(list?.total ?? 0) > recent.length && (
+            <Link href="/app/history">
+              <span>See all {list?.total}</span>
+            </Link>
           )}
+        </Shelf>
+      )}
 
-          {/* ── ACTIVATING STATE ── */}
-          {draft && activating && (
-            <motion.div
-              key="activating"
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              transition={{ duration: 0.3, ease: ORACLE_EASE }}
-              className="flex flex-col items-center py-20 text-center"
-            >
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img
-                src="/logo.png"
-                alt="ORACLE"
-                className="h-28 w-28 rounded-3xl object-contain"
-                draggable={false}
-              />
-              <p className="mt-8 font-mono text-[10px] uppercase tracking-[0.24em] text-white/40">
-                Activating network
-              </p>
-              <p className="mt-4 max-w-md font-serif text-[1.6rem] leading-snug tracking-[-0.015em] text-white">
-                {draft.title}
-              </p>
-            </motion.div>
-          )}
-
-        </AnimatePresence>
+      <div aria-hidden className={styles.curtain}>
+        {SPECIALISTS.map(({ id }, i) => (
+          <span key={id} style={{ background: agentColor(id), "--i": i } as CSSProperties} />
+        ))}
       </div>
-    </main>
+      {phase === "starting" && draft && (
+        <p role="status" className={styles.letIn}>
+          <Typed text={ASKING.starting} speed={40} />
+        </p>
+      )}
+    </div>
   );
+}
+
+/* ------------------------------------------------------------------ */
+
+function useGrowing(value: string) {
+  const ref = useRef<HTMLTextAreaElement>(null);
+  // Grow with the text, including when the type size or the window changes.
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const fit = () => {
+      el.style.height = "0px";
+      el.style.height = `${el.scrollHeight + 1}px`;
+    };
+    fit();
+    void document.fonts?.ready.then(fit);
+    window.addEventListener("resize", fit);
+    return () => window.removeEventListener("resize", fit);
+  }, [value]);
+  // Ready to type on a computer. On a phone this would throw up the keyboard.
+  useEffect(() => {
+    if (window.matchMedia("(pointer: fine)").matches) ref.current?.focus({ preventScroll: true });
+  }, []);
+  return ref;
+}
+
+const onEnter = (act: () => void) => (e: KeyboardEvent<HTMLTextAreaElement>) => {
+  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+    e.preventDefault();
+    act();
+  }
+};
+
+function Ask({
+  value,
+  busy,
+  says,
+  error,
+  onChange,
+  onSubmit,
+}: {
+  value: string;
+  busy: boolean;
+  says: string;
+  error: string | null;
+  onChange: (value: string) => void;
+  onSubmit: () => void;
+}) {
+  const id = useId();
+  const ref = useGrowing(value);
+
+  // Picking an example fills the field; put the cursor at its end.
+  const typed = useRef(value);
+  useEffect(() => {
+    if (value !== typed.current) {
+      typed.current = value;
+      ref.current?.focus();
+      ref.current?.setSelectionRange(value.length, value.length);
+    }
+  }, [value, ref]);
+
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        onSubmit();
+      }}
+    >
+      <h1 className="sr-only">
+        <label htmlFor={id}>What are you deciding?</label>
+      </h1>
+      <p className={styles.says} role={error ? "alert" : "status"}>
+        <Typed key={error ?? says} text={error ?? says} speed={24} />
+      </p>
+      <textarea
+        ref={ref}
+        id={id}
+        rows={1}
+        maxLength={8000}
+        value={value}
+        readOnly={busy}
+        placeholder="Should I…"
+        aria-invalid={!!error}
+        onChange={(e) => {
+          typed.current = e.target.value;
+          onChange(e.target.value);
+        }}
+        onKeyDown={onEnter(() => !busy && onSubmit())}
+        className={`${styles.question} ${styles.field} ${scaleFor(value)}`}
+      />
+      <div className={styles.actions} data-on={value.trim() !== "" || undefined}>
+        <button type="submit" disabled={busy || value.trim() === ""} className={styles.pill}>
+          {busy ? "Reading" : "Tell ORACLE"}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+/** One thing at a time, the way a person would ask. */
+function Question({
+  text,
+  value,
+  position,
+  total,
+  onChange,
+  onNext,
+  onBack,
+  onSkipAll,
+}: {
+  text: string;
+  value: string;
+  position: number;
+  total: number;
+  onChange: (value: string) => void;
+  onNext: () => void;
+  onBack: () => void;
+  onSkipAll: () => void;
+}) {
+  const id = useId();
+  const ref = useGrowing(value);
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        onNext();
+      }}
+    >
+      <p className={styles.count}>
+        {total === 1 ? "One thing I need to know" : position === 1 ? `${["", "One", "Two", "Three", "Four", "Five"][total] ?? total} quick things` : position === total ? "Last one" : `${total - position + 1} to go`}
+      </p>
+      <h1 className={`${styles.question} ${text.length <= 60 ? styles.medium : styles.long2}`}>
+        <label htmlFor={id}>
+          <Typed text={text} speed={16} />
+        </label>
+      </h1>
+      <textarea
+        ref={ref}
+        id={id}
+        rows={1}
+        maxLength={400}
+        value={value}
+        placeholder="Your answer"
+        onChange={(e) => onChange(e.target.value)}
+        onKeyDown={onEnter(onNext)}
+        className={`${styles.field} ${styles.reply}`}
+      />
+      <div className={styles.actions} data-on>
+        <button type="submit" className={styles.pill}>
+          {value.trim() ? (position === total ? "Done" : "Next") : "Not sure"}
+        </button>
+        <button type="button" onClick={onBack} className={styles.plain}>
+          Back
+        </button>
+        {position < total && (
+          <button type="button" onClick={onSkipAll} className={styles.plain}>
+            Skip the rest
+          </button>
+        )}
+      </div>
+    </form>
+  );
+}
+
+function Review({
+  draft,
+  answered,
+  signedIn,
+  error,
+  onRemoveAssumption,
+  onStart,
+  onQuestions,
+  onEdit,
+}: {
+  draft: Draft;
+  answered: number;
+  signedIn: boolean;
+  error: string | null;
+  onRemoveAssumption: (text: string) => void;
+  onStart: () => void;
+  onQuestions: () => void;
+  onEdit: () => void;
+}) {
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  useEffect(() => headingRef.current?.focus({ preventScroll: true }), []);
+  const line = useMemo(() => (answered > 0 ? ASKING.reviewAnswered : ASKING.review), [answered]);
+
+  return (
+    <div>
+      <p className={styles.says}>
+        <Typed text={line} speed={22} />
+      </p>
+      <h1 ref={headingRef} tabIndex={-1} className={`${styles.question} ${scaleFor(draft.title)} outline-none`}>
+        {draft.title}
+      </h1>
+      {draft.objective !== draft.raw && <p className={styles.objective}>{draft.objective}</p>}
+
+      {draft.assumptions.length > 0 && (
+        <section className={styles.assuming}>
+          <h2>I&apos;m assuming</h2>
+          <ul>
+            <AnimatePresence initial={false}>
+              {draft.assumptions.map((text) => (
+                <motion.li key={text} exit={{ height: 0, opacity: 0, x: 60 }} transition={{ duration: 0.3, ease: ORACLE_EASE }}>
+                  <span>{text}</span>
+                  <button type="button" onClick={() => onRemoveAssumption(text)} aria-label={`Not true: ${text}`}>
+                    Not true
+                  </button>
+                </motion.li>
+              ))}
+            </AnimatePresence>
+          </ul>
+        </section>
+      )}
+
+      {error && (
+        <p role="alert" className={styles.problem}>
+          {error}
+        </p>
+      )}
+      <div className={styles.actions} data-on>
+        <button type="button" onClick={onStart} className={styles.pill}>
+          {signedIn ? "Let them in" : "Sign in to continue"}
+        </button>
+        <button type="button" onClick={onEdit} className={styles.plain}>
+          Change the question
+        </button>
+        {draft.clarifyingQuestions.length > answered && (
+          <button type="button" onClick={onQuestions} className={styles.plain}>
+            Answer {answered > 0 ? "the rest" : "your questions"}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function Shelf({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <section className={styles.shelf}>
+      <h2>{title}</h2>
+      <div>{children}</div>
+    </section>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+
+function scaleFor(text: string): string {
+  if (text.length <= 44) return styles.short;
+  if (text.length <= 130) return styles.medium;
+  return styles.long;
 }
 
 function fallbackTitle(text: string): string {
   const firstLine = text.split("\n")[0].trim();
-  return firstLine.length > 3 && firstLine.length <= 96
-    ? firstLine
-    : `${firstLine.slice(0, 88)}${firstLine.length > 88 ? "…" : ""}`;
+  // The API needs at least three characters, so a tiny first line isn't a title.
+  const source = firstLine.length >= 3 ? firstLine : text.replace(/\s+/g, " ");
+  return source.length <= 96 ? source : `${source.slice(0, 88).trimEnd()}…`;
 }
 
 function describeError(e: unknown): string {
@@ -458,5 +543,5 @@ function describeError(e: unknown): string {
     }
     return e.message;
   }
-  return e instanceof Error ? e.message : "Something went wrong";
+  return "The investigation couldn't start. Check your connection and try again.";
 }

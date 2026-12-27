@@ -1,0 +1,131 @@
+/* Investigate and Debate. */
+.shell {
+  font-family: var(--font-landing), system-ui, sans-serif;
+  font-feature-settings: normal;
+}
+.shell :is(a, button, select, summary):focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: 3px;
+}
+.shell input:focus {
+  outline: none;
+}
+.title {
+  font-weight: 300;
+  letter-spacing: -0.03em;
+  line-height: 1.12;
+  text-wrap: balance;
+}
+
+/* ── Agent network ─────────────────────────────── */
+.network {
+  container-type: inline-size;
+}
+@media (min-width: 1024px) {
+  .network {
+    height: 100%;
+  }
+}
+.seats {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  padding: 20px;
+}
+.card {
+  min-height: 132px;
+  padding: 16px;
+}
+/* On a phone every agent stays in view; the activity below has the words. */
+@container (max-width: 539px) {
+  .seats {
+    gap: 8px;
+    padding: 12px 16px;
+  }
+  .card {
+    min-height: 0;
+    padding: 10px 12px;
+  }
+  .card .words,
+  .card .count {
+    display: none;
+  }
+  .card .name {
+    margin-bottom: 18px;
+  }
+  .card .foot {
+    padding: 0;
+    margin: -19px 0 0 56px;
+  }
+}
+.hub {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  padding-bottom: 8px;
+  --hub: 60px;
+}
+.lines {
+  display: none;
+}
+@container (min-width: 800px) {
+  .seats {
+    min-height: 100%;
+    grid-template-columns: minmax(0, 290px) minmax(200px, 1fr) minmax(0, 290px);
+    grid-template-rows: repeat(3, auto);
+    align-content: center;
+    align-items: center;
+    column-gap: 56px;
+    row-gap: 28px;
+    max-width: 1080px;
+    margin: 0 auto;
+    padding: 24px;
+  }
+  .hub {
+    grid-column: 2;
+    grid-row: 1 / 3;
+    align-self: center;
+    flex-direction: column;
+    text-align: center;
+    gap: 20px;
+    padding: 0;
+    --hub: 148px;
+  }
+  .lines {
+    display: block;
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    overflow: visible;
+  }
+  .seat1 { grid-area: 1 / 1; }
+  .seat2 { grid-area: 1 / 3; }
+  .seat3 { grid-area: 2 / 1; }
+  .seat4 { grid-area: 2 / 3; }
+  .seat5 { grid-area: 3 / 1; }
+  .seat6 { grid-area: 3 / 3; }
+  .seat7 { grid-area: 3 / 2; }
+}
+
+/* A task going out, or a finding coming back. */
+.courier {
+  offset-rotate: 0deg;
+  animation: courier 900ms cubic-bezier(0.45, 0, 0.2, 1) both;
+}
+@keyframes courier {
+  from { offset-distance: 0%; opacity: 1; }
+  85% { opacity: 1; }
+  to { offset-distance: 100%; opacity: 0; }
+}
+
+/* ── Round table ───────────────────────────────── */
+.seat {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transition: transform 520ms cubic-bezier(0.22, 1, 0.36, 1);
+}
